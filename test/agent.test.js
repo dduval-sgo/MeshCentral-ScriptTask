@@ -55,6 +55,7 @@ function fakeExecFile(file, args) {
             const m = /^\.\/(\S+) > (\S+) < \/dev\/null$/.exec(line);
             if (m) {
                 const script = fs.readFileSync(path.posix.join(cwd, m[1]), 'utf8');
+                child.script = script;
                 const echo = /echo (.*)/.exec(script);
                 fs.writeFileSync(path.posix.join(cwd, m[2]), echo ? echo[1] + '\n' : '');
                 if (/hang/.test(script)) return; // Still running
@@ -185,4 +186,26 @@ test('variable values are inserted exactly as written', async function () {
     call({ pluginaction: 'triggerJob', jobId: 'literal', scriptId: 's7', scriptHash: 'h7', dispatchTime: 1, replaceVars: { pw: 'a$&b$1$$c', url: 'page#top#end' } });
     await wait(); await wait();
     assert.strictEqual(lastSent('jobComplete').retVal, 'a$&b$1$$c page#top#end VAR_NOT_FOUND done');
+});
+
+test('text between two # that is not a variable name is left alone', async function () {
+    const content = [
+        '#!/bin/bash',
+        '# shellcheck disable=SC1091  # a comment after a comment',
+        '#   sudo ./x.sh --commit      # after the reboot',
+        'n=${#a}${#b} <# block comment #>',
+        'echo #name# # see #name# and #GBL:runTime#',
+        'echo #missing# #also.missing-2#'
+    ].join('\n');
+    cache['pluginScriptTask_script_s8'] = JSON.stringify({ _id: 's8', contentHash: 'h8', filetype: 'bash', content: content });
+    call({ pluginaction: 'triggerJob', jobId: 'comments', scriptId: 's8', scriptHash: 'h8', dispatchTime: 1, replaceVars: { name: 'world', 'GBL:runTime': 'now' } });
+    await wait(); await wait();
+    assert.strictEqual(shells[shells.length - 1].script, [
+        '#!/bin/bash',
+        '# shellcheck disable=SC1091  # a comment after a comment',
+        '#   sudo ./x.sh --commit      # after the reboot',
+        'n=${#a}${#b} <# block comment #>',
+        'echo world # see world and now',
+        'echo VAR_NOT_FOUND VAR_NOT_FOUND'
+    ].join('\n'));
 });

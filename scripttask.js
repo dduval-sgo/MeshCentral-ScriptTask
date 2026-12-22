@@ -185,7 +185,9 @@ module.exports.scripttask = function (parent) {
                         obj.invalidate({ nodeIds: [job.node] });
                         return;
                     }
-                    var foundVars = script.content.match(/#(.*?)#/g);
+                    // Every #name# a variable could have (no spaces or #, as cleanVar requires). Text such as
+                    // "# comment  # more" isn't a name, and no longer hides a real #name# later on the same line.
+                    var foundVars = script.content.match(/#[^#\s]+#/g);
                     var replaceVars = {};
                     if (foundVars != null && foundVars.length > 0) {
                         var foundVarNames = [];

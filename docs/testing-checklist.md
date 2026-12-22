@@ -41,6 +41,7 @@ On a device's **Plugins** tab, ScriptTask section:
 - [ ] A global variable, a device-group variable and a device variable with the same name: the device value wins on that device, the group value on another device in the group, the global value elsewhere.
 - [ ] A **secret** variable: hidden in Variables and in the editor's hover until Reveal; the script still receives the real value.
 - [ ] A name with no value runs as `VAR_NOT_FOUND`, and the Variables section lists it as undefined.
+- [ ] A Bash script with a comment after a comment (`# a  # b`) and `${#a}${#b}` runs with those lines unchanged.
 - [ ] `#GBL:nodeName#`, `#GBL:meshName#`, `#GBL:tags#`, `#GBL:os#`, `#GBL:scriptName#`, `#GBL:runTime#`, `#GBL:nodeId#`, `#GBL:meshId#` and `#GBL:runBy#` are filled in.
 - [ ] A variable whose value contains `$&` or `#text#` (e.g. a password) reaches the script unchanged.
 

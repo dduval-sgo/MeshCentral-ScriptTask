@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Known Issues]
 - None. Please feel free to submit an issue via [GitHub](https://github.com/dduval-sgo/MeshCentral-ScriptTask/issues) if you find anything.
 
+## [0.1.4] - 2026-12-08
+### Fixed
+- Any text between two `#` on a line was replaced with `VAR_NOT_FOUND` on the device, comments included, so a Bash line like `# shellcheck disable=SC1091  # note` became the command `VAR_NOT_FOUND note`, and `${#a}${#b}` and PowerShell's `<# ... #>` were changed too. Only `#name#` with a variable-style name (letters, digits, `_ : . -`, the same rule the editor highlights by) becomes `VAR_NOT_FOUND` now. The server also no longer misses a real `#name#` that follows such text on the same line.
+
 ## [0.1.3] - 2026-10-26
 ### Added
 - Built-in variables `#GBL:nodeName#`, `#GBL:meshName#`, `#GBL:tags#`, `#GBL:os#`, `#GBL:scriptName#` and `#GBL:runTime#`. Device details are read from MeshCentral when the run is sent, only for scripts that use them. ([#9](https://github.com/dduval-sgo/MeshCentral-ScriptTask/issues/9))

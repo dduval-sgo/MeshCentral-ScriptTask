@@ -571,7 +571,9 @@ function runScript(sObj, jObj) {
             sObj.content = sObj.content.split('#' + key + '#').join(token);
             dbg('replacing var ' + key);
         });
-        sObj.content = sObj.content.replace(new RegExp('#(.*?)#', 'g'), 'VAR_NOT_FOUND');
+        // Only #name# where name could be a variable (letters, digits, _ : . -), the same rule the editor highlights by.
+        // Other text between two # is left alone: "# comment  # more", ${#a}${#b}, <# ... #>.
+        sObj.content = sObj.content.replace(new RegExp('#[A-Za-z0-9_:.\\-]+#', 'g'), 'VAR_NOT_FOUND');
         values.forEach(function(v) { sObj.content = sObj.content.split(v[0]).join(v[1]); });
     }
     runningJobs.push(jObj.jobId);

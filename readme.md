@@ -99,7 +99,7 @@ The agent writes each script, with its variables filled in, and its output to a 
 
 ## Variables
 
-Scripts can use variables written as `#name#`. A variable can apply to all devices (global), one script, one device group, or one device. When names match, the most specific value wins: device, then device group, then script, then global, then built-in. Names with no value anywhere are replaced with `VAR_NOT_FOUND`.
+Scripts can use variables written as `#name#`. A variable can apply to all devices (global), one script, one device group, or one device. When names match, the most specific value wins: device, then device group, then script, then global, then built-in. Names with no value anywhere are replaced with `VAR_NOT_FOUND`. Only `#name#` where the name is letters, digits and `_ : . -` counts as a variable; other text between two `#`, such as a Bash comment after a comment (`# a  # b`), `${#a}${#b}` or PowerShell's `<# ... #>`, is left as written.
 
 Built-in variables:
 

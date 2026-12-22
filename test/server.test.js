@@ -769,6 +769,19 @@ test('without a loadable MongoDB driver, the plugin logs why and MeshCentral kee
     assert.strictEqual(r.ok, false, 'requests fail with an error instead of crashing');
 });
 
+test('variables: a #name# after other text between two # is still found', async function () {
+    const ctx = createPlugin(); await ready(ctx);
+    const p = ctx.plugin, sent = [];
+    p.meshServer.webserver.wsagents[LIN] = { dbNodeKey: LIN, dbMeshKey: MESH, send: function (m) { sent.push(JSON.parse(m)); } };
+    const sid = (await rpc(p, 'admin', 'addScript', { name: 'Comments', filetype: 'bash', content: '# a comment  # more\necho x # see #region#\nn=${#a}${#b}' })).data.id;
+    assert.ok((await rpc(p, 'admin', 'addVar', { name: 'region', scope: 'global', value: 'east' })).ok);
+    await rpc(p, 'admin', 'runScript', { scriptId: sid, nodeIds: [LIN] });
+    await p.queueRun(); await wait(200);
+    const vars = sent.find(m => m.pluginaction == 'triggerJob').replaceVars;
+    assert.strictEqual(vars.region, 'east');
+    delete p.meshServer.webserver.wsagents[LIN];
+});
+
 test('built-in variables describe the device, its group, the script and the run', async function () {
     const ctx = createPlugin(); await ready(ctx);
     const p = ctx.plugin, sent = [];
