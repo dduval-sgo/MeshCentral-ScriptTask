@@ -10,9 +10,14 @@
 const esbuild = require('esbuild');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 const OUT_DIR = path.join(__dirname, '..', '..', 'includes', 'vendor');
 const OUT = path.join(OUT_DIR, 'st-codemirror.min.js');
+// The bundle is written in parts, which scripttask.js (serveEditorBundle) joins, so that every file in the plugin's zip
+// stays under 64 KB compressed. See issue #14.
+const PARTS = 3; // Same number as in scripttask.js
+const MAX_COMPRESSED = 60000;
 
 esbuild.build({
     entryPoints: [path.join(__dirname, 'src', 'editor.js')],
@@ -22,9 +27,16 @@ esbuild.build({
     target: ['es2020'],
     legalComments: 'none',
     metafile: true,
+    write: false,
     banner: { js: '/* ScriptTask editor: CodeMirror 6 and code themes, MIT licensed (see LICENSE-codemirror). Built by tools/build-editor. */' },
     outfile: OUT
 }).then((result) => {
+    const bundle = Buffer.from(result.outputFiles[0].contents), size = Math.ceil(bundle.length / PARTS);
+    for (let i = 0; i < PARTS; i++) {
+        const part = bundle.subarray(i * size, (i + 1) * size);
+        if (zlib.deflateRawSync(part).length > MAX_COMPRESSED) throw new Error('Part ' + (i + 1) + ' is too large: raise PARTS here and EDITOR_BUNDLE_PARTS in scripttask.js');
+        fs.writeFileSync(OUT + '.part' + (i + 1), part);
+    }
     // Collect the licence of every package that ended up in the bundle
     const packages = new Map();
     Object.keys(result.metafile.inputs).forEach((input) => {
@@ -47,5 +59,5 @@ esbuild.build({
     packages.forEach((p, name) => { const key = p.text || ('(' + p.license + ', no licence file in package)'); if (!byText.has(key)) byText.set(key, []); byText.get(key).push(name); });
     byText.forEach((names, text) => { out += '\n----------------------------------------\n' + names.sort().join(', ') + '\n\n' + text + '\n'; });
     fs.writeFileSync(path.join(OUT_DIR, 'LICENSE-codemirror'), out);
-    console.log('Wrote ' + OUT + ' (' + Math.round(fs.statSync(OUT).size / 1024) + ' KB) with ' + packages.size + ' packages');
+    console.log('Wrote ' + OUT + ' in ' + PARTS + ' parts (' + Math.round(bundle.length / 1024) + ' KB) with ' + packages.size + ' packages');
 }).catch((e) => { console.error(e); process.exit(1); });
