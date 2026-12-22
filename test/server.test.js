@@ -224,6 +224,40 @@ test('include paths are restricted to the includes folder', async function () {
     assert.deepStrictEqual(served, [['vendor/preact-10.29.8.umd.js', path.join(__dirname, '..', 'includes') + '/']]);
 });
 
+test('the editor bundle is served whole from its parts', async function () {
+    const ctx = createPlugin(); await ready(ctx);
+    const get = function () {
+        return new Promise(function (resolve) {
+            const res = { headers: {}, setHeader: function (k, v) { this.headers[k] = v; }, send: function (b) { this.body = b; resolve(this); }, sendStatus: function (c) { this.statusCode = c; resolve(this); } };
+            ctx.plugin.serveInclude({ query: { path: 'vendor/st-codemirror.min.js' } }, res);
+        });
+    };
+    const res = await get();
+    assert.match(res.headers['Content-Type'], /javascript/);
+    const code = res.body.toString('utf8');
+    assert.ok(code.startsWith('/* ScriptTask editor'));
+    new (require('vm').Script)(code); // Throws if a part is missing, cut short or out of order
+    const stored = fs.readdirSync(path.join(__dirname, '..', 'includes', 'vendor')).filter(f => f.startsWith('st-codemirror.min.js'));
+    assert.strictEqual(res.body.length, stored.reduce((n, f) => n + fs.statSync(path.join(__dirname, '..', 'includes', 'vendor', f)).size, 0), 'every stored part is served');
+    ctx.plugin.INCLUDES = path.join(ctx.dataDir, 'missing') + '/';
+    assert.strictEqual((await get()).statusCode, 404);
+});
+
+// MeshCentral 1.3.2 and earlier hang on larger files on some Node versions, so the plugin never installs (issue #14)
+test('every file in the download is under 64 KB compressed', function () {
+    const root = path.join(__dirname, '..'), tooLarge = [];
+    assert.match(fs.readFileSync(path.join(root, '.gitattributes'), 'utf8'), /^\/docs export-ignore$/m);
+    (function walk(dir) {
+        fs.readdirSync(dir, { withFileTypes: true }).forEach(function (e) {
+            const file = path.join(dir, e.name), rel = path.relative(root, file);
+            if (['.git', 'node_modules'].includes(e.name) || rel == 'docs') return;
+            if (e.isDirectory()) return walk(file);
+            if (require('zlib').deflateRawSync(fs.readFileSync(file)).length >= 65536) tooLarge.push(rel);
+        });
+    })(root);
+    assert.deepStrictEqual(tooLarge, []);
+});
+
 // ---- Scheduling engine ----
 
 async function scheduleOn(ctx, user, sched) {

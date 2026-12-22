@@ -273,9 +273,23 @@ module.exports.scripttask = function (parent) {
         });
     };
 
+    // The editor bundle is stored in parts and joined here. MeshCentral 1.3.2 and earlier can't unzip files over 64 KB
+    // (compressed) on some Node versions, 26 included, so the plugin never installs. To be removed: issue #14.
+    var EDITOR_BUNDLE = 'vendor/st-codemirror.min.js', EDITOR_BUNDLE_PARTS = 3; // Same number as in tools/build-editor/build.js
+    obj.serveEditorBundle = function(res) {
+        var fs = require('fs'), reads = [];
+        for (var i = 1; i <= EDITOR_BUNDLE_PARTS; i++) reads.push(fs.promises.readFile(obj.INCLUDES + EDITOR_BUNDLE + '.part' + i));
+        return Promise.all(reads).then(function(parts) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+            res.send(Buffer.concat(parts));
+        }).catch(function() { if (!res.headersSent) res.sendStatus(404); });
+    };
+
     obj.serveInclude = function(req, res) {
         var path = req.query.path;
         if (typeof path != 'string' || !/^[A-Za-z0-9_\-]+(\/[A-Za-z0-9_\-.]+)*\.(js|css)$/.test(path) || path.indexOf('..') !== -1) { res.sendStatus(404); return; }
+        if (path == EDITOR_BUNDLE) return obj.serveEditorBundle(res);
         res.sendFile(path, { root: obj.INCLUDES, dotfiles: 'deny', maxAge: '1h' }, function (err) { if (err && !res.headersSent) res.sendStatus(404); });
     };
 

@@ -153,6 +153,8 @@ The plugin needs no build step to install. Front-end libraries are vendored in `
 cd tools/build-editor && npm install && npm run build
 ```
 
+Keep every file under 64 KB compressed, except in `docs/`, which isn't part of the download. MeshCentral 1.3.2 and earlier can't unzip larger files on some Node versions, so the plugin wouldn't install ([#14](https://github.com/dduval-sgo/MeshCentral-ScriptTask/issues/14)). That's why the editor bundle is stored in parts. A test checks this.
+
 Server tests run against a stubbed MeshCentral and need the folder whose `node_modules` contains MeshCentral's NeDB:
 
 ```sh

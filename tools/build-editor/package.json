@@ -1,7 +1,7 @@
 {
   "name": "scripttask-build-editor",
   "private": true,
-  "description": "Builds includes/vendor/st-codemirror.min.js, the ScriptTask script editor. Only needed when changing the editor or upgrading CodeMirror; the built file is committed so plugin installs need no build step.",
+  "description": "Builds includes/vendor/st-codemirror.min.js.part1-3, the ScriptTask script editor. Only needed when changing the editor or upgrading CodeMirror; the built file is committed so plugin installs need no build step.",
   "license": "Apache-2.0",
   "scripts": {
     "build": "node build.js"
