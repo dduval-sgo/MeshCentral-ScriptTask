@@ -54,6 +54,15 @@ On a device's **Plugins** tab, ScriptTask section:
 - [ ] A daily schedule shows the right local time, and the time zone note if your browser's zone differs from the schedule's.
 - [ ] Pause and resume a schedule; edit one; delete one: its pending run disappears from the queue.
 
+### Group schedules
+
+- [ ] On Run, choose **Group or tag**, pick a device group, and schedule a script every 5 minutes. It runs on every device in the group.
+- [ ] **Joining:** move another device into the group, or install a new agent in it. It's included the next time the schedule is due.
+- [ ] **Leaving:** move a device out. It isn't included the next time.
+- [ ] **Tags:** same with a tag: add the tag to one device and remove it from another.
+- [ ] **Offline, then moved:** disconnect a device, let the schedule come due, move the device to another group, and reconnect it. The run shows as Cancelled, and the script didn't run.
+- [ ] The device's own tab lists the schedule as "From" the group or tag, without edit buttons.
+
 ## 5. Several devices and batches
 
 From the ScriptTask page:

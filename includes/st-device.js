@@ -80,7 +80,7 @@
                     </tr>`; })}</tbody>
                 </table><${S.ShowMore} total=${d.queue.length} limit=${qLimit} /></div>`}
                 <div class="st-section-title">Schedules</div>
-                <${S.ScheduleTable} schedules=${d.schedules} scriptName=${props.scriptName} canChange=${function (sc) { return canChange(sc.scheduledById); }} actions=${a} empty="No schedules for this device." />
+                <${S.ScheduleTable} schedules=${d.schedules} scriptName=${props.scriptName} canChange=${function (sc) { return sc.type != 'groupSchedule' && canChange(sc.scheduledById); }} actions=${a} empty="No schedules for this device." />
             </div>
         </div>`;
     }
@@ -171,7 +171,7 @@
                 if (m.library) due.library = true;
                 if (m.variables) due.vars = true;
                 if (m.settings) due.settings = true;
-                if (m.nodeIds && m.nodeIds.indexOf(node._id) >= 0) due.node = true;
+                if (m.schedules || (m.nodeIds && m.nodeIds.indexOf(node._id) >= 0)) due.node = true;
                 if (timer == null) timer = setTimeout(flush, 250);
             });
         }, []);

@@ -26,6 +26,38 @@
     function meshName(id) { return (host && host.meshes && host.meshes[id]) ? host.meshes[id].name : 'Device group'; }
 
 
+    // Group schedules: a target is a device group, a tag, or a tag within a group ({ meshId, tag })
+    function targetLabel(t) {
+        if (t.meshId == null) return 'Tag ' + t.tag;
+        return meshName(t.meshId) + (t.tag != null ? ', tag ' + t.tag : '');
+    }
+    function inTarget(t, n) { return (t.meshId == null || n.meshid == t.meshId) && (t.tag == null || (n.tags || []).indexOf(t.tag) >= 0); }
+    // Devices with an agent, out of those this user can see, that match right now
+    function targetNodes(t) { return ((host && host.nodes) || []).filter(function (n) { return n.mtype == 2 && inTarget(t, n); }); }
+    function TargetCell(props) {
+        var t = props.target, n = targetNodes(t).length;
+        return html`<span class="st-device-cell" title="Runs on whichever devices match when it's due">
+            <${ST.Icon} name=${t.meshId == null ? 'tag' : 'collection'} /><span>${targetLabel(t)}</span>
+            ${props.compact ? null : html`<span class="st-script-path">${n} device${n == 1 ? '' : 's'} now</span>`}
+        </span>`;
+    }
+    // What a group schedule's latest run left out, if anything
+    function groupWarning(s) {
+        var r = s.lastResult, out = [];
+        if (r == null) return null;
+        if (r.problem) return 'Didn\'t run: ' + r.problem;
+        var some = function (n, txt) { if (n) out.push(n + ' ' + txt); };
+        some(r.noAccess, s.scheduledBy + ' can\'t run scripts on');
+        some(r.wrongSystem, 'with the wrong operating system');
+        some(r.busy, 'still on an earlier run');
+        if (r.queued == 0 && out.length == 0) return 'No devices matched last time.';
+        return out.length ? 'Last time skipped devices: ' + out.join(', ') + '.' : null;
+    }
+    function GroupWarning(props) {
+        var w = (props.schedule.type == 'groupSchedule') ? groupWarning(props.schedule) : null;
+        return w ? html`<div class="text-warning-emphasis small"><${ST.Icon} name="exclamation-triangle-fill" class="me-1" />${w}</div>` : null;
+    }
+
     // Windows (true), not Windows (false), or unknown (null) for a device
     function isWindows(n) {
         if (n == null) return null;
@@ -254,7 +286,8 @@
         return html`<div class="table-responsive"><table class="table table-sm st-table">
             <thead><tr><th>${props.showDevice ? 'Device' : 'Script'}</th><th>Repeat</th><th>Next run</th><th>Last run</th><th>Created by</th><th class="st-col-actions"><span class="visually-hidden">Actions</span></th></tr></thead>
             <tbody>${schedules.slice(0, limit[0]).map(function (s) { return html`<tr key=${s._id}>
-                <td>${props.showDevice ? nodeName(s.node) : props.scriptName(s.scriptId)}</td>
+                <td>${props.showDevice ? (s.type == 'groupSchedule' ? html`<${TargetCell} target=${s.target} />` : nodeName(s.node)) : props.scriptName(s.scriptId)}
+                    ${!props.showDevice && s.type == 'groupSchedule' ? html`<div class="text-body-secondary small"><${ST.Icon} name=${s.target.meshId == null ? 'tag' : 'collection'} class="me-1" />From ${targetLabel(s.target)}</div>` : null}<${GroupWarning} schedule=${s} /></td>
                 <td>${ST.fmt.recurrence(s)}${ST.fmt.zoneNote(s) ? ' (' + ST.fmt.zoneNote(s) + ')' : ''}
                     <div class="text-body-secondary small">${ST.fmt.policy(s)}${s.endAt ? ', until ' + ST.fmt.time(s.endAt) : ''}</div></td>
                 <td>${s.paused ? html`<${ST.StatusBadge} status="paused" />` : html`<${ST.Time} t=${s.nextRun} empty="Not scheduled" />`}</td>
@@ -271,17 +304,18 @@
 
     // Schedule actions for ScheduleTable. ctx: setDialog, close, settings() -> server settings, deviceName(schedule), scriptName(id)
     function scheduleActions(ctx) {
+        var where = function (s) { return (s.type == 'groupSchedule') ? 'devices in ' + targetLabel(s.target) : ctx.deviceName(s); };
         return {
             editSchedule: function (s) {
-                ctx.setDialog(html`<${ST.dialogs.Schedule} title=${'Edit schedule: ' + ctx.scriptName(s.scriptId)} subtitle=${'On ' + ctx.deviceName(s) + '. Saving restarts the schedule from now; its pending run is replaced.'} schedule=${s} settings=${ctx.settings()} onClose=${ctx.close} onSubmit=${function (sc) {
+                ctx.setDialog(html`<${ST.dialogs.Schedule} title=${'Edit schedule: ' + ctx.scriptName(s.scriptId)} subtitle=${'On ' + where(s) + '. Saving restarts the schedule from now; ' + (s.type == 'groupSchedule' ? 'runs still waiting for their device are cancelled.' : 'its pending run is replaced.')} schedule=${s} group=${s.type == 'groupSchedule'} settings=${ctx.settings()} onClose=${ctx.close} onSubmit=${function (sc) {
                     return ST.rpc('updateSchedule', { scheduleId: s._id, schedule: sc }).then(function () { ctx.close(); ST.ui.toast('Schedule saved.'); });
                 }} />`);
             },
             pauseSchedule: function (s, paused) {
-                ST.ui.attempt(ST.rpc('pauseSchedule', { scheduleId: s._id, paused: paused }), paused ? 'Schedule paused. Its pending run was removed.' : 'Schedule resumed from its next run.');
+                ST.ui.attempt(ST.rpc('pauseSchedule', { scheduleId: s._id, paused: paused }), paused ? (s.type == 'groupSchedule' ? 'Schedule paused. Its waiting runs were removed.' : 'Schedule paused. Its pending run was removed.') : 'Schedule resumed from its next run.');
             },
             deleteSchedule: function (s) {
-                ST.ui.confirm({ title: 'Delete this schedule?', body: html`<p class="mb-0">${ctx.scriptName(s.scriptId)} (${ST.fmt.recurrence(s).toLowerCase()}) will stop running on ${ctx.deviceName(s)}. Its pending run is cancelled too.</p>`, confirmText: 'Delete schedule', danger: true })
+                ST.ui.confirm({ title: 'Delete this schedule?', body: html`<p class="mb-0">${ctx.scriptName(s.scriptId)} (${ST.fmt.recurrence(s).toLowerCase()}) will stop running on ${where(s)}. ${s.type == 'groupSchedule' ? 'Runs still waiting for their device are cancelled too.' : 'Its pending run is cancelled too.'}</p>`, confirmText: 'Delete schedule', danger: true })
                 .then(function (ok) { if (ok) ST.ui.attempt(ST.rpc('deleteSchedule', { scheduleId: s._id }), 'Schedule deleted.'); });
             }
         };
@@ -344,6 +378,7 @@
     var SCOPE_LABEL = { global: 'Global', script: 'Script', mesh: 'Device group', node: 'Device' };
 
     Object.assign(S, {
+        targetLabel: targetLabel, targetNodes: targetNodes, TargetCell: TargetCell, GroupWarning: GroupWarning,
         store: store, nodeName: nodeName, meshName: meshName, isWindows: isWindows, compatibility: compatibility, ScriptPicker: ScriptPicker, detectType: detectType, buildTree: buildTree,
         Library: Library, ShowMore: ShowMore, sortSchedules: sortSchedules, ScheduleTable: ScheduleTable, scheduleActions: scheduleActions,
         HistoryTable: HistoryTable, NewScriptDialog: NewScriptDialog, VarValue: VarValue, SCOPE_ORDER: SCOPE_ORDER, SCOPE_LABEL: SCOPE_LABEL

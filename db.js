@@ -100,7 +100,7 @@ module.exports.CreateDB = function(meshserver) {
         };
         obj.deleteSchedulesForScript = function(id) {
             id = formatId(id);
-            return obj.scriptFile.deleteMany( { type: 'jobSchedule', scriptId: String(id) } );
+            return obj.scriptFile.deleteMany( { type: { $in: ['jobSchedule', 'groupSchedule'] }, scriptId: String(id) } );
         };
         obj.getByPath = function(path) {
           return obj.scriptFile.find( { type: { $in: [ 'script', 'folder' ] }, path: path }).toArray();
@@ -151,6 +151,15 @@ module.exports.CreateDB = function(meshserver) {
             if (schedObj.node == null || schedObj.scriptId == null) { console.log('PLUGIN: SciptTask: Could not add job schedule'); return false; }
             noteNodeInUse(schedObj.node);
             return obj.scriptFile.insertOne(schedObj);
+        };
+        // Group schedules: one record per schedule. Who is in the group is looked up each time it fires.
+        obj.addGroupSchedule = function(schedObj) {
+            return obj.scriptFile.insertOne(Object.assign({}, schedObj, { type: 'groupSchedule' }));
+        };
+        obj.getGroupSchedules = function(scriptId) {
+            var find = { type: 'groupSchedule' };
+            if (scriptId != null) find.scriptId = String(scriptId);
+            return obj.scriptFile.find(find).toArray();
         };
         obj.removeJobSchedule = function (id) {
             return obj.delete(id);
@@ -299,7 +308,7 @@ module.exports.CreateDB = function(meshserver) {
                 return obj.scriptFile.find( { type: 'batch', createdAt: { $lte: oldTime } } ).toArray();
             }).then(async function(batches) {
                 for (var b of batches) {
-                    var left = await obj.scriptFile.countDocuments( { type: { $in: ['job', 'jobSchedule'] }, batchId: b.batchId } );
+                    var left = await obj.scriptFile.countDocuments( { type: { $in: ['job', 'jobSchedule', 'groupSchedule'] }, batchId: b.batchId } );
                     if (left == 0) await obj.scriptFile.deleteOne( { _id: b._id } );
                 }
             });
