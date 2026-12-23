@@ -52,6 +52,7 @@ module.exports.scripttask = function (parent) {
 
     const MESHRIGHT_REMOTECOMMAND = 0x00020000;
     const SITERIGHT_FULLADMIN = 0xFFFFFFFF;
+    const SITERIGHT_LOCKED = 0x00000020;
     const RECUR_TYPES = ['once', 'minutes', 'hourly', 'daily', 'weekly'];
     const FILE_TYPES = ['ps1', 'bat', 'bash'];
 
@@ -164,6 +165,7 @@ module.exports.scripttask = function (parent) {
     obj.queueRun = async function() {
         if (!obj.isActive()) return;
         if (obj.db == null || typeof obj.db.getPendingJobs != 'function') return; // The database didn't start (see db.js)
+        try { await obj.fireGroupSchedules(); } catch (e) { console.log('PLUGIN: ScriptTask: Could not run group schedules: ', e); }
         try { await obj.expireJobs(); } catch (e) { console.log('PLUGIN: ScriptTask: Could not expire jobs: ', e); }
         var onlineAgents = Object.keys(obj.meshServer.webserver.wsagents);
         //obj.debug('ScriptTask', 'Queue Running', Date().toLocaleString(), 'Online agents: ', onlineAgents);
@@ -184,6 +186,15 @@ module.exports.scripttask = function (parent) {
                         await obj.db.update(job._id, { completeTime: Math.floor(new Date() / 1000), errorVal: 'Script no longer exists in the library.' });
                         obj.invalidate({ nodeIds: [job.node] });
                         return;
+                    }
+                    if (job.groupTarget != null) {
+                        // It may have waited a long time for its device: check that the device still belongs to the schedule
+                        var problem = await obj.groupRunProblem(job);
+                        if (problem != null) {
+                            await obj.db.update(job._id, { completeTime: Math.floor(new Date() / 1000), cancelled: true, errorVal: 'Not run: ' + problem });
+                            obj.invalidate({ nodeIds: [job.node], scriptIds: [job.scriptId] });
+                            return;
+                        }
                     }
                     // Every #name# a variable could have (no spaces or #, as cleanVar requires). Text such as
                     // "# comment  # more" isn't a name, and no longer hides a real #name# later on the same line.
@@ -335,7 +346,7 @@ module.exports.scripttask = function (parent) {
 
     // Record that a job's slot is over (it ran, was missed or was cancelled), so the schedule's next job comes after it
     obj.closeSlot = function(scheduleId, job, extra) {
-        if (scheduleId == null) return Promise.resolve();
+        if (scheduleId == null || job.groupTarget != null) return Promise.resolve(); // Group schedules keep their own time
         var slot = (job.slot != null) ? job.slot : job.dontQueueUntil;
         return obj.db.update(scheduleId, Object.assign({ lastSlot: slot }, extra || {}));
     };
@@ -368,6 +379,102 @@ module.exports.scripttask = function (parent) {
                 obj.invalidate({ nodeIds: [s.node], scriptIds: [s.scriptId] });
             }
         });
+    };
+
+    // -- Group schedules --
+    // A group schedule targets a device group, a tag, or a tag within a group: { meshId, tag }. Nothing is kept per device.
+    // When it's due, the devices that match at that moment each get an ordinary run, if the schedule's owner may run
+    // scripts on them. Its runs carry groupTarget, and their jobSchedule is the group schedule's id.
+
+    obj.inGroupTarget = function(target, node) {
+        return (target.meshId == null || node.meshid == target.meshId) && (target.tag == null || (Array.isArray(node.tags) && node.tags.indexOf(target.tag) >= 0));
+    };
+    // The user a group schedule runs as, or why it can't run
+    obj.groupOwner = function(userId) {
+        var user = (obj.meshServer.webserver.users || {})[userId];
+        if (user == null) return { user: null, problem: 'the account that created the schedule no longer exists.' };
+        if (!obj.isFullAdmin(user) && (user.siteadmin & SITERIGHT_LOCKED) != 0) return { user: null, problem: 'the account that created the schedule is locked.' };
+        if (!obj.hasPerm(user, 'manage')) return { user: null, problem: 'the account that created the schedule is no longer a ScriptTask manager.' };
+        return { user: user, problem: null };
+    };
+    // Script types that can't run on a device (the same rule as compatibility() in st-shared.js)
+    obj.wrongSystem = function(filetype, node) {
+        var win = null;
+        if (node.osdesc) win = /windows/i.test(node.osdesc);
+        else if (node.agent && node.agent.id) win = [1, 2, 3, 4, 21, 22, 34].indexOf(node.agent.id) >= 0;
+        return (filetype == 'bat' && win === false) || (filetype == 'bash' && win === true);
+    };
+    function domainOf(nodeId) { return String(nodeId).split('/')[1] || ''; }
+    function getNodeDoc(nodeId) {
+        return new Promise(function(resolve) { obj.meshServer.db.Get(nodeId, function(err, docs) { resolve((docs && docs[0]) || null); }); });
+    }
+    // Devices with an agent that match a target right now
+    obj.groupMembers = function(target, domain) {
+        return new Promise(function(resolve, reject) {
+            obj.meshServer.db.GetAllTypeNoTypeField('node', domain, function(err, nodes) {
+                if (err || !Array.isArray(nodes)) { reject(err || new Error('Could not list devices.')); return; }
+                resolve(nodes.filter(function(n) { return n.mtype == 2 && obj.inGroupTarget(target, n); }));
+            });
+        });
+    };
+
+    // Queue the runs of every group schedule that is due
+    obj.fireGroupSchedules = function() {
+        return obj.serial(async function() {
+            var now = Math.floor(Date.now() / 1000);
+            var due = (await obj.db.getGroupSchedules()).filter(function(s) { return s.paused !== true && s.nextRun != null && s.nextRun <= now; });
+            for (var s of due) {
+                try { await obj.fireGroupSchedule(s, now); }
+                catch (e) { console.log('PLUGIN: ScriptTask: Could not run a group schedule: ', e); } // Tried again at the next check
+            }
+        });
+    };
+    obj.fireGroupSchedule = async function(s, now) {
+        var script = (await obj.db.get(s.scriptId))[0];
+        if (script == null) { await obj.db.delete(s._id); return; }
+        var settings = await obj.getSettings();
+        var owner = obj.groupOwner(s.scheduledById), slot = s.nextRun, accepted = [];
+        var result = { at: now, queued: 0, busy: 0, noAccess: 0, wrongSystem: 0, problem: owner.problem };
+        if (owner.user != null) {
+            var members = await obj.groupMembers(s.target, s.domain);
+            // A device still waiting for (or running) an earlier run keeps that one, so nothing builds up while it's offline
+            var busy = new Set((await obj.db.getIncompleteJobsForSchedule(s._id)).map(function(j) { return j.node; }));
+            for (var i = 0; i < members.length; i += 50) {
+                var part = members.slice(i, i + 50);
+                var caps = await Promise.all(part.map(function(n) { return obj.getNodeCaps({ domain: { id: s.domain }, user: owner.user }, n._id); }));
+                part.forEach(function(n, k) {
+                    // A tag can be used in groups the owner has nothing to do with. Those devices aren't worth a warning.
+                    if (!caps[k].run) { if (caps[k].node != null || s.target.meshId != null) result.noAccess++; }
+                    else if (obj.wrongSystem(script.filetype, n)) result.wrongSystem++;
+                    else if (busy.has(n._id)) result.busy++;
+                    else accepted.push(n._id);
+                });
+            }
+        }
+        result.queued = accepted.length;
+        // Move on to the next time before queueing anything: a crash here could lose runs, but never repeats them
+        var next = obj.Schedule.nextSlot(s, Math.max(slot + 1, now));
+        // A finished schedule is removed, unless it ended without running anywhere: then it stays, to show why
+        if (next == null && accepted.length > 0) await obj.db.delete(s._id);
+        else await obj.db.update(s._id, Object.assign({ nextRun: next, lastResult: result }, accepted.length ? { lastRun: now } : {}));
+        for (var nodeId of accepted) {
+            await obj.db.addJob({ scriptId: String(s.scriptId), scriptName: script.name, node: nodeId, runBy: s.scheduledBy, runById: s.scheduledById, dontQueueUntil: slot, slot: slot,
+                expiresAt: obj.Schedule.expiresAt(s, slot, settings.skipGraceSeconds), jobSchedule: String(s._id), groupTarget: s.target, batchId: s.batchId });
+        }
+        if (accepted.length) {
+            var batch = await obj.db.getBatch(s.batchId);
+            if (batch != null) await obj.db.update(batch._id, { nodeIds: accepted }); // The devices of its latest run
+        }
+        obj.invalidate({ nodeIds: accepted, scriptIds: [s.scriptId], schedules: true });
+    };
+    // Why a group schedule's queued run must not be sent any more, or null if it's fine
+    obj.groupRunProblem = async function(job) {
+        var owner = obj.groupOwner(job.runById);
+        if (owner.problem != null) return owner.problem;
+        var node = await getNodeDoc(job.node);
+        if (node == null || !obj.inGroupTarget(job.groupTarget, node)) return 'the device left the schedule\'s device group or lost its tag before the run was sent.';
+        var caps = await obj.getNodeCaps({ domain: { id: domainOf(job.node) }, user: owner.user }, job.node);
+        return caps.run ? null : 'the account that created the schedule can no longer run scripts on this device.';
     };
 
     // Close jobs that were never sent before their offline policy ran out. They show as Missed in history.
@@ -426,6 +533,7 @@ module.exports.scripttask = function (parent) {
         if (scopes.library || scopes.variables || scopes.settings || (scopes.scriptIds && scopes.scriptIds.length)) {
             send(['server-allusers'], { library: scopes.library === true, variables: scopes.variables === true, settings: scopes.settings === true, scriptIds: (scopes.scriptIds || []).map(String) });
         }
+        if (scopes.schedules) send(['server-allusers'], { schedules: true }); // Group schedules changed: they can apply to any device
         (scopes.nodeIds || []).forEach(function(nodeId) {
             obj.meshServer.db.Get(nodeId, function(err, nodes) {
                 if (nodes == null || nodes.length != 1) return;
@@ -473,6 +581,20 @@ module.exports.scripttask = function (parent) {
     obj.requireOwnerOrManage = function(session, ownerId) {
         if (obj.hasPerm(session.user, 'manage')) return;
         if (ownerId == null || ownerId != session.user._id) throw new RpcError('You can only change jobs and schedules you created.');
+    };
+
+    // Group schedules can be seen by managers who can see the group. A schedule for a tag alone can be seen by every
+    // manager, but as it reaches devices they may not see, only its owner or a full administrator can change it.
+    obj.canSeeGroupSchedule = function(session, s) {
+        if (!obj.hasPerm(session.user, 'manage') || s.domain != session.domain.id) return false;
+        return s.target.meshId == null || s.scheduledById == session.user._id || obj.isFullAdmin(session.user) || obj.canSeeMesh(session, s.target.meshId);
+    };
+    obj.canChangeGroupSchedule = function(session, s) {
+        return obj.canSeeGroupSchedule(session, s) && (s.target.meshId != null || s.scheduledById == session.user._id || obj.isFullAdmin(session.user));
+    };
+    obj.visibleGroupSchedules = async function(session, scriptId) {
+        return (await obj.db.getGroupSchedules(scriptId)).filter(function(s) { return obj.canSeeGroupSchedule(session, s); })
+            .map(function(s) { s.canChange = obj.canChangeGroupSchedule(session, s); return s; });
     };
 
     // ---- RPC ----
@@ -533,6 +655,20 @@ module.exports.scripttask = function (parent) {
         return sched;
     }
 
+    // A schedule of either kind that this user may change
+    async function changeableSchedule(session, scheduleId) {
+        var s = await getOne(scheduleId);
+        if (s.type == 'groupSchedule') {
+            if (!obj.canSeeGroupSchedule(session, s)) throw new RpcError('Not found. It may have been deleted.');
+            if (!obj.canChangeGroupSchedule(session, s)) throw new RpcError('Only the person who created this schedule or a full administrator can change it.');
+            return s;
+        }
+        if (s.type != 'jobSchedule') throw new RpcError('Not found. It may have been deleted.');
+        await obj.requireNode(session, s.node);
+        obj.requireOwnerOrManage(session, s.scheduledById);
+        return s;
+    }
+
     obj.rpc = {};
 
     // Everything a device tab needs to start: what this user may do, and the device's connection state.
@@ -557,9 +693,21 @@ module.exports.scripttask = function (parent) {
         var results = await Promise.all([
             obj.db.getIncompleteJobsForNode(node._id),
             obj.db.getJobSchedulesForNode(node._id),
-            obj.db.getJobNodeHistory(node._id)
+            obj.db.getJobNodeHistory(node._id),
+            obj.groupSchedulesForNode(node)
         ]);
-        return { online: obj.meshServer.webserver.wsagents[node._id] != null, queue: results[0], schedules: results[1], history: results[2].filter(function(j) { return j.completeTime != null; }) };
+        return { online: obj.meshServer.webserver.wsagents[node._id] != null, queue: results[0], schedules: results[1].concat(results[3]), history: results[2].filter(function(j) { return j.completeTime != null; }) };
+    };
+
+    // Group schedules that will run on this device, as things stand
+    obj.groupSchedulesForNode = async function(node) {
+        var out = [], list = (await obj.db.getGroupSchedules()).filter(function(s) { return s.domain == domainOf(node._id) && (s.paused === true || s.nextRun != null) && obj.inGroupTarget(s.target, node); });
+        for (var s of list) {
+            var owner = obj.groupOwner(s.scheduledById), script = (await obj.db.get(s.scriptId))[0];
+            if (owner.user == null || script == null || obj.wrongSystem(script.filetype, node)) continue;
+            if ((await obj.getNodeCaps({ domain: { id: s.domain }, user: owner.user }, node._id)).run) { delete s.lastResult; out.push(s); }
+        }
+        return out;
     };
 
     obj.rpc.runScript = async function(args, session) {
@@ -606,6 +754,26 @@ module.exports.scripttask = function (parent) {
         return { accepted: allowed.accepted.length, refused: allowed.refused, batchId: batchId };
     };
 
+    // Schedule a script on whichever devices are in a device group, or have a tag, each time it's due
+    obj.rpc.addGroupSchedule = async function(args, session) {
+        obj.requireManage(session);
+        var script = await getOne(args.scriptId, 'script');
+        var t = (args.target != null && typeof args.target == 'object') ? args.target : {};
+        var target = { meshId: (t.meshId == null) ? null : id(t.meshId), tag: (t.tag == null) ? null : str(t.tag, 128) };
+        if (target.meshId == null && target.tag == null) throw new RpcError('Choose a device group or a tag.');
+        if (target.meshId != null && !obj.canSeeMesh(session, target.meshId)) throw new RpcError('Device group not found.');
+        var sched = cleanSchedule(args.schedule);
+        sched.anchor = 'slot'; // One timetable for every device, so late runs can't shift it
+        var first = obj.Schedule.nextSlot(sched, Math.max(sched.startAt, Math.floor(Date.now() / 1000) - 300));
+        if (first == null) throw new RpcError('This schedule has no runs left. Choose a later time.');
+        var batchId = await obj.startBatch(session, script, [], args.name, true, sched, target);
+        await obj.db.addGroupSchedule(Object.assign({ scriptId: String(script._id), target: target, domain: session.domain.id, scheduledBy: session.user.name, scheduledById: session.user._id,
+            lastRun: null, nextRun: first, lastResult: null, paused: false, batchId: batchId }, sched));
+        obj.invalidate({ scriptIds: [String(script._id)], schedules: true });
+        if (first <= Math.floor(Date.now() / 1000)) obj.queueRun();
+        return { batchId: batchId };
+    };
+
     // Cancel an incomplete job (permission already checked)
     obj.cancelJobDoc = async function(job, userName) {
         if (job.dispatchTime == null) {
@@ -643,24 +811,40 @@ module.exports.scripttask = function (parent) {
     };
 
     obj.deleteScheduleDoc = async function(sched) {
+        if (sched.type == 'groupSchedule') {
+            await obj.serial(async function() {
+                await obj.db.deleteUndispatchedJobsForSchedule(sched._id); // Scripts already running still report back
+                await obj.db.delete(sched._id);
+            });
+            obj.invalidate({ scriptIds: [sched.scriptId], schedules: true });
+            return;
+        }
         await obj.db.deletePendingJobsForSchedule(sched._id);
         await obj.db.delete(sched._id);
         obj.invalidate({ nodeIds: [sched.node], scriptIds: [sched.scriptId] });
     };
 
     obj.rpc.deleteSchedule = async function(args, session) {
-        var sched = await getOne(args.scheduleId, 'jobSchedule');
-        await obj.requireNode(session, sched.node);
-        obj.requireOwnerOrManage(session, sched.scheduledById);
-        await obj.deleteScheduleDoc(sched);
+        await obj.deleteScheduleDoc(await changeableSchedule(session, args.scheduleId));
         return true;
     };
 
     obj.rpc.updateSchedule = async function(args, session) {
-        var existing = await getOne(args.scheduleId, 'jobSchedule');
-        await obj.requireNode(session, existing.node);
-        obj.requireOwnerOrManage(session, existing.scheduledById);
+        var existing = await changeableSchedule(session, args.scheduleId);
         var sched = cleanSchedule(args.schedule);
+        if (existing.type == 'groupSchedule') {
+            sched.anchor = 'slot';
+            var next = obj.Schedule.nextSlot(sched, Math.floor(Date.now() / 1000) + 1);
+            if (next == null) throw new RpcError('This schedule has no runs left. Choose a later time.');
+            await obj.serial(async function() {
+                await obj.db.deleteUndispatchedJobsForSchedule(existing._id);
+                await obj.db.update(existing._id, Object.assign({}, sched, { nextRun: existing.paused ? null : next, lastResult: null }));
+                var batch = await obj.db.getBatch(existing.batchId);
+                if (batch != null) await obj.db.update(batch._id, { schedule: sched });
+            });
+            obj.invalidate({ scriptIds: [existing.scriptId], schedules: true });
+            return true;
+        }
         await obj.db.deleteUndispatchedJobsForSchedule(existing._id);
         // Start afresh from now: no run for a slot that has already passed
         await obj.db.update(existing._id, Object.assign(sched, { lastSlot: Math.floor(Date.now() / 1000), nextRun: null, anchorAt: null }));
@@ -670,6 +854,16 @@ module.exports.scripttask = function (parent) {
     };
 
     obj.pauseScheduleDoc = async function(existing, paused) {
+        if (existing.type == 'groupSchedule') {
+            var next = paused ? null : obj.Schedule.nextSlot(existing, Math.floor(Date.now() / 1000) + 1);
+            if (!paused && next == null) throw new RpcError('This schedule has no runs left. Edit it to choose a later time.');
+            await obj.serial(async function() {
+                if (paused) await obj.db.deleteUndispatchedJobsForSchedule(existing._id);
+                await obj.db.update(existing._id, { paused: paused, nextRun: next });
+            });
+            obj.invalidate({ scriptIds: [existing.scriptId], schedules: true });
+            return;
+        }
         if (paused) {
             await obj.db.deleteUndispatchedJobsForSchedule(existing._id);
             await obj.db.update(existing._id, { paused: true, nextRun: null });
@@ -682,9 +876,7 @@ module.exports.scripttask = function (parent) {
     };
 
     obj.rpc.pauseSchedule = async function(args, session) {
-        var existing = await getOne(args.scheduleId, 'jobSchedule');
-        await obj.requireNode(session, existing.node);
-        obj.requireOwnerOrManage(session, existing.scheduledById);
+        var existing = await changeableSchedule(session, args.scheduleId);
         await obj.pauseScheduleDoc(existing, args.paused === true);
         return true;
     };
@@ -719,6 +911,7 @@ module.exports.scripttask = function (parent) {
         var out = {};
         if (typeof f.scriptId == 'string' && f.scriptId) out.scriptId = f.scriptId.substring(0, 128);
         if (Array.isArray(f.nodeIds) && f.nodeIds.length) out.nodeIds = f.nodeIds.filter(function(n) { return typeof n == 'string'; }).slice(0, 5000);
+        if (typeof f.meshId == 'string' && f.meshId) out.meshId = f.meshId.substring(0, 128); // Group schedules for this device group
         if (typeof f.runBy == 'string' && f.runBy.trim()) out.runBy = f.runBy.trim().substring(0, 128);
         if (typeof f.status == 'string' && f.status) out.status = f.status;
         if (f.source == 'manual' || f.source == 'schedule') out.source = f.source;
@@ -781,8 +974,15 @@ module.exports.scripttask = function (parent) {
         var visible = await obj.visibleNodes(session);
         var nodes = new Set(nodeScope(filters, visible));
         var runBy = filters.runBy ? new RegExp(escapeRegex(filters.runBy), 'i') : null;
-        var list = (await obj.db.getAllSchedules()).filter(function(s) {
-            if (!nodes.has(s.node)) return false;
+        // Group schedules, when filtering: those for the chosen device group, or those the chosen device is in
+        var groups = await obj.visibleGroupSchedules(session);
+        if (filters.meshId) groups = groups.filter(function(s) { return s.target.meshId == filters.meshId; });
+        else if (filters.nodeIds) {
+            var device = (filters.nodeIds.length == 1 && await obj.canSeeNode(session, filters.nodeIds[0])) ? await getNodeDoc(filters.nodeIds[0]) : null;
+            groups = groups.filter(function(s) { return device != null && obj.inGroupTarget(s.target, device); });
+        }
+        var list = (await obj.db.getAllSchedules()).concat(groups).filter(function(s) {
+            if (s.type == 'jobSchedule' && !nodes.has(s.node)) return false;
             if (filters.scriptId && s.scriptId != filters.scriptId) return false;
             if (filters.batchId && s.batchId != filters.batchId) return false;
             if (runBy && !runBy.test(s.scheduledBy || '')) return false;
@@ -870,9 +1070,12 @@ module.exports.scripttask = function (parent) {
         for (var id of (Array.isArray(args.scheduleIds) ? args.scheduleIds : []).slice(0, 1000)) {
             var found = await obj.db.get(String(id));
             var sched = found[0];
-            if (sched == null || sched.type != 'jobSchedule' || !visible.has(sched.node)) { skipped++; continue; }
-            if (args.action == 'delete') await obj.deleteScheduleDoc(sched);
-            else if ((args.action == 'pause') != (sched.paused === true)) await obj.pauseScheduleDoc(sched, args.action == 'pause');
+            var allowed = sched != null && ((sched.type == 'jobSchedule') ? visible.has(sched.node) : (sched.type == 'groupSchedule' && obj.canChangeGroupSchedule(session, sched)));
+            if (!allowed) { skipped++; continue; }
+            try {
+                if (args.action == 'delete') await obj.deleteScheduleDoc(sched);
+                else if ((args.action == 'pause') != (sched.paused === true)) await obj.pauseScheduleDoc(sched, args.action == 'pause');
+            } catch (e) { if (e instanceof RpcError) { skipped++; continue; } throw e; }
             done++;
         }
         return { done: done, skipped: skipped };
@@ -926,10 +1129,10 @@ module.exports.scripttask = function (parent) {
         }
         return { accepted: accepted, refused: refused };
     };
-    obj.startBatch = async function(session, script, nodeIds, name, recurring, sched) {
+    obj.startBatch = async function(session, script, nodeIds, name, recurring, sched, target) {
         var batchId = require('crypto').randomBytes(9).toString('hex');
         await obj.db.addBatch({ batchId: batchId, name: (typeof name == 'string' && name.trim()) ? name.trim().substring(0, 120) : null, scriptId: String(script._id), scriptName: script.name,
-            createdBy: session.user.name, createdById: session.user._id, createdAt: Math.floor(Date.now() / 1000), createdMs: Date.now(), nodeIds: nodeIds, recurring: recurring === true, schedule: sched || null });
+            createdBy: session.user.name, createdById: session.user._id, createdAt: Math.floor(Date.now() / 1000), createdMs: Date.now(), nodeIds: nodeIds, recurring: recurring === true, schedule: sched || null, target: target || null });
         return batchId;
     };
 
@@ -1017,7 +1220,7 @@ module.exports.scripttask = function (parent) {
         var order = { complete: 0, error: 0, missed: 1, cancelled: 1, stale: 2, dispatched: 3, queued: 4, waiting: 4, scheduled: 5 };
         var list = Object.keys(groups).map(function(k) { return groups[k]; }).sort(function(a, b) { return (order[a.state] - order[b.state]) || (b.nodeIds.length - a.nodeIds.length); });
         return { batch: batch, slots: slots, slot: slot, counts: countStates(jobs, now), groups: list, rows: rows,
-            missing: batch.nodeIds.filter(function(n) { return visible.has(n) && latest[n] == null; }) };
+            missing: batch.target ? [] : batch.nodeIds.filter(function(n) { return visible.has(n) && latest[n] == null; }) };
     };
 
     obj.rpc.targetSets = function(args, session) {
@@ -1049,8 +1252,8 @@ module.exports.scripttask = function (parent) {
     obj.rpc.scriptData = async function(args, session) {
         obj.requireManage(session);
         var script = await getOne(args.scriptId, 'script');
-        var results = await Promise.all([obj.db.getJobScriptHistory(script._id), obj.db.getJobSchedulesForScript(script._id)]);
-        return { history: results[0], schedules: results[1] };
+        var results = await Promise.all([obj.db.getJobScriptHistory(script._id), obj.db.getJobSchedulesForScript(script._id), obj.visibleGroupSchedules(session, script._id)]);
+        return { history: results[0], schedules: results[1].concat(results[2]) };
     };
 
     obj.rpc.addScript = async function(args, session) {
@@ -1131,11 +1334,11 @@ module.exports.scripttask = function (parent) {
         } else throw new RpcError('Only scripts and folders can be deleted.');
         for (var s of scripts) {
             var schedules = await obj.db.getJobSchedulesForScript(s._id);
-            for (var sc of schedules) await obj.db.deletePendingJobsForSchedule(sc._id);
+            for (var sc of schedules.concat(await obj.db.getGroupSchedules(s._id))) await obj.db.deletePendingJobsForSchedule(sc._id);
             await obj.db.deleteSchedulesForScript(s._id);
             await obj.db.deleteVariablesForScript(s._id);
         }
-        obj.invalidate({ library: true, variables: true, scriptIds: scripts.map(function(s) { return s._id; }) });
+        obj.invalidate({ library: true, variables: true, schedules: true, scriptIds: scripts.map(function(s) { return s._id; }) });
         return true;
     };
 
@@ -1254,7 +1457,14 @@ module.exports.scripttask = function (parent) {
             obj.db.findJobs(recent([ { $or: [ { $and: isFailed }, { missed: true } ] } ]), { completeTime: -1 }, 0, 8),
             obj.db.getAllSchedules()
         ]);
-        var schedules = r[4].filter(function(s) { return visible.has(s.node); });
+        var groups = await obj.visibleGroupSchedules(session);
+        var schedules = r[4].filter(function(s) { return visible.has(s.node); }).concat(groups);
+        // A group schedule has no queued runs until it's due, so its next time is listed on its own
+        var groupNext = [];
+        for (var g of groups.filter(function(s) { return s.paused !== true && s.nextRun != null; })) {
+            var gs = (await obj.db.get(g.scriptId))[0];
+            if (gs != null) groupNext.push({ _id: g._id, target: g.target, scriptId: g.scriptId, scriptName: gs.name, batchId: g.batchId, dontQueueUntil: g.nextRun, state: 'scheduled' });
+        }
         var trim = function(j) {
             ['returnVal', 'errorVal'].forEach(function(k) { if (typeof j[k] == 'string' && j[k].length > 300) j[k] = j[k].substring(0, 300); });
             return j;
@@ -1269,7 +1479,7 @@ module.exports.scripttask = function (parent) {
             failures: r[3].map(trim),
             stale: queue.filter(function(j) { return j.state == 'stale'; }).sort(function(a, b) { return a.dispatchTime - b.dispatchTime; }).slice(0, 8),
             // Schedules' next runs, soonest first, including ones already due and waiting for their device
-            upNext: queue.filter(function(j) { return j.jobSchedule != null && ['scheduled', 'queued', 'waiting'].indexOf(j.state) >= 0; }).sort(function(a, b) { return a.dontQueueUntil - b.dontQueueUntil; }).slice(0, 10)
+            upNext: queue.filter(function(j) { return j.jobSchedule != null && ['scheduled', 'queued', 'waiting'].indexOf(j.state) >= 0; }).concat(groupNext).sort(function(a, b) { return a.dontQueueUntil - b.dontQueueUntil; }).slice(0, 10)
         };
     };
 
@@ -1322,7 +1532,7 @@ module.exports.scripttask = function (parent) {
                     if (job.interrupted) update.interrupted = false; // It finished after all: its real result replaces "Interrupted"
                     return obj.db.update(jobId, update)
                     .then(() => {
-                        if (job.jobSchedule == null || job.cancelled || job.interrupted) return; // Its slot was closed when it was cancelled or interrupted
+                        if (job.jobSchedule == null || job.groupTarget != null || job.cancelled || job.interrupted) return; // Its slot was closed when it was cancelled or interrupted
                         return obj.db.get(job.jobSchedule)
                         .then((found) => {
                             if (found.length == 0) return;

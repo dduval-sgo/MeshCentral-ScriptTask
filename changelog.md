@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Known Issues]
 - None. Please feel free to submit an issue via [GitHub](https://github.com/dduval-sgo/MeshCentral-ScriptTask/issues) if you find anything.
 
+## [0.2.0] - Unreleased
+### Added
+- Group schedules: schedule a script on a device group, a tag, or a tag within a group, instead of on chosen devices. The devices are looked up each time the schedule is due, so devices added later are included and ones that leave are not. Choose **Group or tag** on the Run page. ([#16](https://github.com/dduval-sgo/MeshCentral-ScriptTask/issues/16))
+
+Existing schedules are unchanged: they stay on the devices they were created for.
+
 ## [0.1.5] - 2026-12-22
 ### Fixed
 - On some Node versions (24.16, 24.17, and 26.1 or later), clicking Install did nothing: the plugin stayed "Disabled", with no error. MeshCentral 1.3.2 and earlier can't unzip files larger than 64 KB compressed on those versions. ScriptTask's download no longer has any: `docs/` is left out, and the code editor is stored in three parts that the server joins. If an earlier install got stuck, just click Install again. ([#14](https://github.com/dduval-sgo/MeshCentral-ScriptTask/issues/14) tracks removing the workaround)

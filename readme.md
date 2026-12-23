@@ -54,7 +54,7 @@ Users can cancel their own pending runs and change or delete their own schedules
 |---|---|
 | **Overview** | Queue counts, errors, missed and completed runs in the last 24 hours, runs that need attention, what runs next, and recent batches. |
 | **Library** | Folder tree (drag to move, drop files to upload) and, for each script, a code editor plus its schedules, history and variables. |
-| **Run** | Pick a script and devices (search, device group, tag, OS, online status, saved device sets), then run now or schedule. |
+| **Run** | Pick a script and devices (search, device group, tag, OS, online status, saved device sets), or a whole device group or tag, then run now or schedule. |
 | **Batches** | Runs on several devices, with devices grouped by identical output, CSV export, and Run again on failed devices. |
 | **Queue** | Every pending run, with filters and bulk cancel or run now. |
 | **Schedules** | Every schedule, soonest first, with bulk pause, resume and delete. |
@@ -90,6 +90,16 @@ A run only happens while its device is online. Each schedule chooses what happen
 
 - **If the device is offline:** run when it reconnects, run only if it reconnects within a set time, or skip. Runs that don't happen are recorded as **Missed**. A device that was offline never gets a burst of catch-up runs: only the latest due run is kept.
 - **If a run happens late:** keep the original timetable, or shift the following runs to when it actually ran.
+
+### Group schedules
+
+On the Run page, choose **Group or tag** to schedule a script on a device group, a tag, or a tag within a group. The devices are looked up each time the schedule is due: ones you add later are included, and ones that leave are not. A device that joins after a run was due starts with the next one, so a one-time group schedule doesn't reach devices added after it ran.
+
+- **Offline devices** follow the schedule's offline setting. A device that still has an unfinished run from the schedule isn't given another, so nothing builds up.
+- **Waiting runs** are cancelled if the device has left the group or lost the tag by the time it connects.
+- **Permissions:** only managers can create them. Each run is checked against the rights of the person who created the schedule: devices they can't run scripts on are skipped, and nothing runs if their account is deleted, locked or no longer a manager. The Schedules page shows what the last run skipped.
+- **Changing them:** managers who can see the device group can change its schedules. A schedule for a tag alone can reach any group, so only its creator or a full administrator can change it.
+- Late runs can't shift a group schedule's timetable, and its runs appear in the Queue only once they're due.
 
 Each run is sent to its device once. If the device or its agent restarts before the script reports back (a script that reboots the device, for example), the run is recorded as **Interrupted** and isn't run again; use Run again if you want it rerun.
 

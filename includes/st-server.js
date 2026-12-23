@@ -179,7 +179,7 @@
                         <span>${ST.fmt.filetype(filetype[0])}</span>
                     </div>`) : null}
                 ${tab[0] == 'schedules' ? (data[0] == null ? html`<${ST.Spinner} />` : html`
-                    <${S.ScheduleTable} schedules=${data[0].schedules} showDevice=${true} canChange=${function () { return true; }} actions=${props.scheduleActions} empty="This script isn't scheduled on any device." />`) : null}
+                    <${S.ScheduleTable} schedules=${data[0].schedules} showDevice=${true} canChange=${function (s) { return s.canChange !== false; }} actions=${props.scheduleActions} empty="This script isn't scheduled on any device." />`) : null}
                 ${tab[0] == 'history' ? (data[0] == null ? html`<${ST.Spinner} />` : html`
                     <${S.HistoryTable} jobs=${data[0].history.filter(function (j) { return j.completeTime != null; })} showDevice=${true} empty="This script hasn't run anywhere yet."
                         onOpen=${function (j) { a.openOutput(j); }} />`) : null}
@@ -264,6 +264,7 @@
         if (query.script) f.scriptId = query.script;
         if (query.device) f.nodeIds = [query.device];
         else if (query.group) f.nodeIds = agentNodes().filter(function (n) { return n.meshid == query.group; }).map(function (n) { return n._id; }).concat(['none']);
+        if (query.group && !query.device) f.meshId = query.group; // Group schedules for this group
         ['status', 'source', 'runBy', 'q'].forEach(function (k) { if (query[k]) f[k] = query[k]; });
         if (query.batch) f.batchId = query.batch;
         if (query.from) f.from = Math.floor(new Date(query.from + 'T00:00').getTime() / 1000);
@@ -453,8 +454,19 @@
             if (action != 'delete') { go(); return; }
             ST.ui.confirm({ title: 'Delete ' + plural(ids.length, 'schedule') + '?', body: 'They stop running, and their pending runs are cancelled. Past runs stay in history.', confirmText: 'Delete schedules', danger: true }).then(function (ok) { if (ok) go(); });
         };
-        var runNow = function (s) { ST.ui.attempt(ST.rpc('runScript', { scriptId: s.scriptId, nodeIds: [s.node] }), props.scriptName(s.scriptId) + ' queued on ' + nodeName(s.node) + '. The schedule is unchanged.'); };
-        return html`<${ListFrame} kind="schedules" title="Schedules" subtitle="Every schedule on the devices you can see, soonest first" query=${props.query} items=${props.items} onQuery=${props.onQuery}
+        var runNow = function (s) {
+            if (s.type == 'groupSchedule') {
+                // Runs on the group as it is now, with this user's own rights
+                var item = props.items.find(function (i) { return i._id == s.scriptId; });
+                var ids = S.targetNodes(s.target).filter(function (n) { var c = item && S.compatibility(item.filetype, S.isWindows(n)); return !(c && c.block); }).map(function (n) { return n._id; });
+                if (ids.length == 0) { ST.ui.toast('No devices you can see match ' + S.targetLabel(s.target) + ' right now.', 'error'); return; }
+                ST.ui.confirm({ title: 'Run now on ' + plural(ids.length, 'device') + '?', body: props.scriptName(s.scriptId) + ' runs on the devices in ' + S.targetLabel(s.target) + ' right now. The schedule is unchanged.', confirmText: 'Run now' })
+                .then(function (ok) { if (ok) ST.ui.attempt(ST.rpc('runScript', { scriptId: s.scriptId, nodeIds: ids })).then(function (r) { if (r) ST.ui.toast('Queued on ' + plural(r.accepted, 'device') + (r.refused.length ? '. Skipped ' + r.refused.length + ' you can\'t run scripts on.' : '.')); }); });
+                return;
+            }
+            ST.ui.attempt(ST.rpc('runScript', { scriptId: s.scriptId, nodeIds: [s.node] }), props.scriptName(s.scriptId) + ' queued on ' + nodeName(s.node) + '. The schedule is unchanged.');
+        };
+        return html`<${ListFrame} kind="schedules" title="Schedules" subtitle="Every schedule on the devices and groups you can see, soonest first" query=${props.query} items=${props.items} onQuery=${props.onQuery}
             state=${state} page=${list.page} empty="No schedules." emptyIcon="clock"
             bulk=${html`<${BulkBar} count=${sel.ids.size} onClear=${sel.clear}>
                 <button class="btn btn-sm st-btn-quiet" onClick=${function () { bulk('pause'); }}><${ST.Icon} name="pause-fill" class="me-1" />Pause</button>
@@ -464,21 +476,21 @@
             <div class="table-responsive"><table class="table table-sm table-hover st-table mb-0">
                 <thead><tr>
                     <th class="st-col-check"><input class="form-check-input" type="checkbox" aria-label="Select all on this page" checked=${sel.all} onChange=${sel.toggleAll} /></th>
-                    <th>Script</th><th>Device</th><th>Repeat</th><th>Next run</th><th>Last run</th><th>Created by</th><th class="st-col-actions"><span class="visually-hidden">Actions</span></th>
+                    <th>Script</th><th>Device or group</th><th>Repeat</th><th>Next run</th><th>Last run</th><th>Created by</th><th class="st-col-actions"><span class="visually-hidden">Actions</span></th>
                 </tr></thead>
                 <tbody>${state.rows.map(function (s) { return html`<tr key=${s._id} class=${sel.has(s._id) ? 'table-active' : ''}>
                     <td class="st-col-check"><input class="form-check-input" type="checkbox" aria-label=${'Select ' + props.scriptName(s.scriptId)} checked=${sel.has(s._id)} onChange=${function () { sel.toggle(s._id); }} /></td>
                     <td>${props.scriptName(s.scriptId)}<${BatchLink} id=${s.batchId} /></td>
-                    <td><${DeviceCell} id=${s.node} /></td>
+                    <td>${s.type == 'groupSchedule' ? html`<${S.TargetCell} target=${s.target} />` : html`<${DeviceCell} id=${s.node} />`}<${S.GroupWarning} schedule=${s} /></td>
                     <td>${ST.fmt.recurrence(s)}${ST.fmt.zoneNote(s) ? ' (' + ST.fmt.zoneNote(s) + ')' : ''}<div class="text-body-secondary small">${ST.fmt.policy(s)}${s.endAt ? ', until ' + ST.fmt.time(s.endAt) : ''}</div></td>
                     <td>${s.paused ? html`<${ST.StatusBadge} status="paused" />` : html`<${ST.Time} t=${s.nextRun} empty="Not scheduled" />`}</td>
                     <td><${ST.Time} t=${s.lastRun} empty="Never" /></td>
                     <td>${s.scheduledBy}</td>
                     <td class="st-col-actions"><div class="btn-group btn-group-sm">
-                        <button class="btn st-btn-quiet" title="Edit this schedule" onClick=${function () { a.editSchedule(s); }}><${ST.Icon} name="pencil" /><span class="visually-hidden">Edit</span></button>
+                        <button class="btn st-btn-quiet" title="Edit this schedule" disabled=${s.canChange === false} onClick=${function () { a.editSchedule(s); }}><${ST.Icon} name="pencil" /><span class="visually-hidden">Edit</span></button>
                         <button class="btn st-btn-quiet" title="Run now, without changing the schedule" onClick=${function () { runNow(s); }}><${ST.Icon} name="send" /><span class="visually-hidden">Run now</span></button>
-                        <button class="btn st-btn-quiet" title=${s.paused ? 'Resume this schedule' : 'Pause this schedule'} onClick=${function () { a.pauseSchedule(s, !s.paused); }}><${ST.Icon} name=${s.paused ? 'play-fill' : 'pause-fill'} /><span class="visually-hidden">${s.paused ? 'Resume' : 'Pause'}</span></button>
-                        <button class="btn btn-outline-danger" title="Delete this schedule" onClick=${function () { a.deleteSchedule(s); }}><${ST.Icon} name="trash3" /><span class="visually-hidden">Delete</span></button>
+                        <button class="btn st-btn-quiet" title=${s.paused ? 'Resume this schedule' : 'Pause this schedule'} disabled=${s.canChange === false} onClick=${function () { a.pauseSchedule(s, !s.paused); }}><${ST.Icon} name=${s.paused ? 'play-fill' : 'pause-fill'} /><span class="visually-hidden">${s.paused ? 'Resume' : 'Pause'}</span></button>
+                        <button class="btn btn-outline-danger" title="Delete this schedule" disabled=${s.canChange === false} onClick=${function () { a.deleteSchedule(s); }}><${ST.Icon} name="trash3" /><span class="visually-hidden">Delete</span></button>
                     </div></td>
                 </tr>`; })}</tbody>
             </table></div>
@@ -522,6 +534,9 @@
         var sel = useState(function () { return new Set(q.devices ? q.devices.split(',') : []); }), selected = sel[0];
         var f = useState({ text: '', group: '', tag: '', os: '', conn: '' }), filt = f[0];
         var batchName = useState('');
+        // auto: target a device group or tag instead of chosen devices
+        var mode = useState('pick'), auto = mode[0] == 'auto';
+        var tgt = useState({ meshId: null, tag: null }), target = tgt[0], hasTarget = target.meshId != null || target.tag != null;
         var sets = useState([]), setId = useState('');
         var limit = useState(DEVICE_ROWS);
         useEffect(function () { ST.rpc('targetSets').then(sets[1], function () { }); }, []);
@@ -535,7 +550,10 @@
         var tags = useMemo(function () { var t = {}; nodes.forEach(function (n) { n.tags.forEach(function (x) { t[x] = 1; }); }); return Object.keys(t).sort(); }, [nodes]);
         var blockedReason = function (n) { if (item == null) return null; var c = S.compatibility(item.filetype, S.isWindows(n.node)); return (c && c.block) ? c.msg : null; };
         var text = filt.text.trim().toLowerCase();
+        var allGroups = useMemo(function () { return Object.keys(host.meshes || {}).map(function (k) { return host.meshes[k]; }).filter(function (m) { return m.mtype == 2; }).sort(function (a, b) { return a.name.localeCompare(b.name); }); }, []);
+        var matching = (auto && hasTarget) ? new Set(S.targetNodes(target).map(function (n) { return n._id; })) : new Set();
         var shown = nodes.filter(function (n) {
+            if (auto) return matching.has(n._id);
             if (text && n.name.toLowerCase().indexOf(text) < 0) return false;
             if (filt.group && n.meshid != filt.group) return false;
             if (filt.tag && n.tags.indexOf(filt.tag) < 0) return false;
@@ -552,7 +570,7 @@
         var toggle = function (id) { var n = new Set(selected); if (n.has(id)) n.delete(id); else n.add(id); setSelection(n); };
         var toggleShown = function () { var n = new Set(selected); choosable.forEach(function (x) { if (allShown) n.delete(x._id); else n.add(x._id); }); setSelection(n); };
         // Selected devices that exist here, and those of them the chosen script can run on
-        var picked = nodes.filter(function (n) { return selected.has(n._id); });
+        var picked = nodes.filter(function (n) { return (auto ? matching : selected).has(n._id); });
         var targets = picked.filter(function (n) { return !blockedReason(n); }).map(function (n) { return n._id; });
         var skipped = picked.length - targets.length;
         var offline = picked.filter(function (n) { return !n.online && !blockedReason(n); }).length;
@@ -590,6 +608,14 @@
             ST.ui.attempt(ST.rpc('runScript', { scriptId: item._id, nodeIds: targets, name: batchName[0] || undefined })).then(function (r) { if (r) done(r, 'Queued'); });
         };
         var schedule = function () {
+            if (auto) {
+                props.setDialog(html`<${ST.dialogs.Schedule} title=${'Schedule ' + item.name} group=${true} subtitle=${'On whichever devices are in ' + S.targetLabel(target) + ' each time it\'s due'} settings=${props.settings} onClose=${props.close} onSubmit=${function (sc) {
+                    return ST.rpc('addGroupSchedule', { scriptId: item._id, target: target, schedule: sc, name: batchName[0] || undefined }).then(function (r) {
+                        props.close(); ST.ui.toast('Scheduled on ' + S.targetLabel(target) + '.'); props.go({ section: 'schedules', query: { batch: r.batchId } });
+                    });
+                }} />`);
+                return;
+            }
             props.setDialog(html`<${ST.dialogs.Schedule} title=${'Schedule ' + item.name} subtitle=${'On ' + plural(targets.length, 'device')} settings=${props.settings} onClose=${props.close} onSubmit=${function (sc) {
                 return ST.rpc('addSchedule', { scriptId: item._id, nodeIds: targets, schedule: sc, name: batchName[0] || undefined }).then(function (r) { props.close(); done(r, 'Scheduled'); });
             }} />`);
@@ -609,16 +635,29 @@
             <div class="card">
                 <div class="card-header st-run-devices-head">
                     <span><${ST.Icon} name="collection" class="me-1" />Devices</span>
-                    <div class="st-run-sets">
+                    <div class="btn-group btn-group-sm" role="group" aria-label="How to choose devices">
+                        <button class=${'btn ' + (auto ? 'st-btn-quiet' : 'btn-secondary')} aria-pressed=${!auto} onClick=${function () { mode[1]('pick'); }}>Choose devices</button>
+                        <button class=${'btn ' + (auto ? 'btn-secondary' : 'st-btn-quiet')} aria-pressed=${auto} onClick=${function () { mode[1]('auto'); }}>Group or tag</button>
+                    </div>
+                    ${auto ? null : html`<div class="st-run-sets">
                         <select class="form-select form-select-sm" aria-label="Saved device sets" value=${setId[0]} onChange=${function (e) { loadSet(e.target.value); }}>
                             <option value="">${sets[0].length ? 'Saved sets…' : 'No saved sets'}</option>
                             ${sets[0].map(function (t) { return html`<option value=${t._id}>${t.name} (${t.nodeIds.length})</option>`; })}
                         </select>
                         <button class="btn btn-sm st-btn-quiet text-nowrap" disabled=${picked.length == 0} onClick=${saveSet} title="Save the selected devices as a named set"><${ST.Icon} name="bookmark-plus" class="me-1" />Save set</button>
                         ${setId[0] ? html`<button class="btn btn-sm btn-outline-danger" onClick=${deleteSet} title="Delete this saved set"><${ST.Icon} name="trash3" /><span class="visually-hidden">Delete set</span></button>` : null}
-                    </div>
+                    </div>`}
                 </div>
                 <div class="card-body pb-2">
+                    ${auto ? html`<div class="st-filters mb-2">
+                        <select class="form-select form-select-sm" aria-label="Target device group" value=${target.meshId || ''} onChange=${function (e) { tgt[1]({ meshId: e.target.value || null, tag: target.tag }); }}>
+                            <option value="">${target.tag == null ? 'Choose a device group' : 'Any device group'}</option>${allGroups.map(function (m) { return html`<option value=${m._id}>${m.name}</option>`; })}
+                        </select>
+                        <select class="form-select form-select-sm" aria-label="Target tag" value=${target.tag || ''} onChange=${function (e) { tgt[1]({ meshId: target.meshId, tag: e.target.value || null }); }}>
+                            <option value="">${target.meshId == null ? 'or a tag' : 'Any tag'}</option>${tags.map(function (t) { return html`<option value=${t}>${t}</option>`; })}
+                        </select>
+                    </div>
+                    <div class="form-text mt-0 mb-2">A schedule runs on whichever devices match each time it's due, so devices you add later are included and ones that leave are not. Run now uses the devices that match now.</div>` : html`
                     <div class="st-filters mb-2">
                         <input type="search" class="form-control form-control-sm" placeholder="Search devices" aria-label="Search devices" value=${filt.text} onInput=${function (e) { setFilter('text', e.target.value); }} />
                         <select class="form-select form-select-sm" aria-label="Device group" value=${filt.group} onChange=${function (e) { setFilter('group', e.target.value); }}>
@@ -633,18 +672,18 @@
                         <select class="form-select form-select-sm" aria-label="Show" value=${filt.conn} onChange=${function (e) { setFilter('conn', e.target.value); }}>
                             <option value="">Online and offline</option><option value="online">Online</option><option value="offline">Offline</option><option value="selected">Selected only</option>
                         </select>
-                    </div>
+                    </div>`}
                 </div>
                 ${nodes.length == 0 ? html`<${ST.Empty} icon="collection">You don't have any devices with an agent.</${ST.Empty}>` : html`
                 <div class="table-responsive st-run-table"><table class="table table-sm table-hover st-table mb-0">
                     <thead><tr>
-                        <th class="st-col-check"><input class="form-check-input" type="checkbox" aria-label="Select all shown" checked=${allShown} disabled=${choosable.length == 0} onChange=${toggleShown} /></th>
+                        ${auto ? null : html`<th class="st-col-check"><input class="form-check-input" type="checkbox" aria-label="Select all shown" checked=${allShown} disabled=${choosable.length == 0} onChange=${toggleShown} /></th>`}
                         <th>Device</th><th>Group</th><th>OS</th><th>Tags</th>
                     </tr></thead>
-                    <tbody>${shown.length == 0 ? html`<tr><td colspan="5" class="text-center text-body-secondary py-3">No devices match.</td></tr>` : shown.slice(0, limit[0]).map(function (n) {
+                    <tbody>${shown.length == 0 ? html`<tr><td colspan="5" class="text-center text-body-secondary py-3">${auto && !hasTarget ? 'Choose a device group or a tag.' : 'No devices match.'}</td></tr>` : shown.slice(0, limit[0]).map(function (n) {
                         var why = blockedReason(n);
-                        return html`<tr key=${n._id} class=${(selected.has(n._id) ? 'table-active' : '') + (why ? ' st-row-blocked' : '')} title=${why || ''}>
-                            <td class="st-col-check"><input class="form-check-input" type="checkbox" aria-label=${'Select ' + n.name} checked=${selected.has(n._id)} disabled=${why && !selected.has(n._id)} onChange=${function () { toggle(n._id); }} /></td>
+                        return html`<tr key=${n._id} class=${(!auto && selected.has(n._id) ? 'table-active' : '') + (why ? ' st-row-blocked' : '')} title=${why || ''}>
+                            ${auto ? null : html`<td class="st-col-check"><input class="form-check-input" type="checkbox" aria-label=${'Select ' + n.name} checked=${selected.has(n._id)} disabled=${why && !selected.has(n._id)} onChange=${function () { toggle(n._id); }} /></td>`}
                             <td><span class=${'st-dot me-2 ' + (n.online ? 'st-dot-on' : 'st-dot-off')} title=${n.online ? 'Online' : 'Offline'}></span>${n.name}${why ? html`<div class="st-combo-reason">${why}</div>` : null}</td>
                             <td class="text-body-secondary">${meshName(n.meshid)}</td>
                             <td class="text-nowrap">${OS_LABEL[n.os]}</td>
@@ -657,14 +696,14 @@
             <div class="st-run-bar card">
                 <div class="card-body">
                     <div class="st-run-summary">
-                        <strong>${plural(picked.length, 'device')} selected</strong>
-                        ${picked.length ? html`<button class="btn btn-sm btn-link p-0" onClick=${function () { setSelection(new Set()); }}>Clear</button>` : null}
+                        <strong>${plural(picked.length, 'device')} ${auto ? (picked.length == 1 ? 'matches now' : 'match now') : 'selected'}</strong>
+                        ${picked.length && !auto ? html`<button class="btn btn-sm btn-link p-0" onClick=${function () { setSelection(new Set()); }}>Clear</button>` : null}
                         ${skipped ? html`<div class="text-warning-emphasis small"><${ST.Icon} name="exclamation-triangle-fill" class="me-1" />${plural(skipped, 'device')} can't run ${ST.fmt.filetype(item.filetype)} scripts and will be skipped.</div>` : null}
                         ${offline ? html`<div class="text-body-secondary small"><${ST.Icon} name="wifi-off" class="me-1" />${plural(offline, 'device')} offline: runs wait until they connect.</div>` : null}
                     </div>
                     <div class="st-run-submit">
                     <input class="form-control form-control-sm st-run-name" placeholder="Batch name (optional)" aria-label="Batch name" maxlength="120" value=${batchName[0]} onInput=${function (e) { batchName[1](e.target.value); }} />
-                    <button class="btn st-btn-quiet" disabled=${item == null || targets.length == 0} onClick=${schedule}><${ST.Icon} name="calendar-plus" class="me-1" />Schedule…</button>
+                    <button class="btn st-btn-quiet" disabled=${item == null || (auto ? !hasTarget : targets.length == 0)} onClick=${schedule}><${ST.Icon} name="calendar-plus" class="me-1" />Schedule…</button>
                     <button class="btn btn-primary" disabled=${item == null || targets.length == 0} onClick=${runNow}><${ST.Icon} name="play-fill" class="me-1" />Run now${targets.length > 1 ? ' on ' + targets.length : ''}</button>
                     </div>
                 </div>
@@ -713,7 +752,7 @@
                     <thead><tr><th>Batch</th><th>Started</th><th>Devices</th><th class="st-col-results">Results</th></tr></thead>
                     <tbody>${state.rows.map(function (b) { return html`<tr key=${b.batchId} class="st-clickable" tabindex="0" onClick=${function () { open(b); }} onKeyDown=${function (e) { if (e.key == 'Enter') open(b); }}>
                         <td><a href=${'#/batch/' + b.batchId} onClick=${function (e) { e.preventDefault(); }}>${batchTitle(b)}</a>
-                            <div class="text-body-secondary small">${b.name ? b.scriptName + ' · ' : ''}${b.recurring ? html`<${ST.Icon} name="clock" class="me-1" />Scheduled: ${ST.fmt.recurrence(b.schedule || {})}` : 'Run now'}</div></td>
+                            <div class="text-body-secondary small">${b.name ? b.scriptName + ' · ' : ''}${b.recurring ? html`<${ST.Icon} name="clock" class="me-1" />Scheduled: ${ST.fmt.recurrence(b.schedule || {})}${b.target ? ' · ' + S.targetLabel(b.target) : ''}` : 'Run now'}</div></td>
                         <td class="text-nowrap"><${ST.Time} t=${b.createdAt} /><div class="text-body-secondary small">${b.createdBy}</div></td>
                         <td>${b.visibleDevices}${b.visibleDevices != b.nodeIds.length ? html`<span class="text-body-secondary small"> of ${b.nodeIds.length}</span>` : null}</td>
                         <td class="st-col-results">${b.recurring && b.slot ? html`<div class="text-body-secondary small mb-1">${b.slot > ST.now() ? 'Next' : 'Latest'}: ${ST.fmt.time(b.slot)}</div>` : null}<${StateBar} counts=${b.counts} /></td>
@@ -796,7 +835,7 @@
             <${BackLink} go=${props.go} />
             <div class="st-list-head">
                 <h2 class="h4 mb-0">${batchTitle(b)}</h2>
-                <span class="text-body-secondary small">${b.name ? b.scriptName + ' · ' : ''}${b.recurring ? 'Scheduled: ' + ST.fmt.recurrence(b.schedule || {}) + ' · ' : ''}${plural(b.nodeIds.length, 'device')} · started by ${b.createdBy} <${ST.Time} t=${b.createdAt} /></span>
+                <span class="text-body-secondary small">${b.name ? b.scriptName + ' · ' : ''}${b.recurring ? 'Scheduled: ' + ST.fmt.recurrence(b.schedule || {}) + ' · ' : ''}${b.target ? S.targetLabel(b.target) : plural(b.nodeIds.length, 'device')} · started by ${b.createdBy} <${ST.Time} t=${b.createdAt} /></span>
             </div>
             ${b.recurring ? html`<div class="st-batch-slot">
                 <label class="form-label mb-0" for="st-slot">Run</label>
@@ -818,7 +857,7 @@
                 <button class=${'btn ' + (view[0] == 'groups' ? 'btn-secondary' : 'st-btn-quiet')} aria-pressed=${view[0] == 'groups'} onClick=${function () { setView('groups'); }}>By result</button>
                 <button class=${'btn ' + (view[0] == 'devices' ? 'btn-secondary' : 'st-btn-quiet')} aria-pressed=${view[0] == 'devices'} onClick=${function () { setView('devices'); }}>By device</button>
             </div>
-            ${groups.length == 0 ? html`<div class="card"><${ST.Empty} icon="collection">No runs on devices you can see.</${ST.Empty}></div>`
+            ${groups.length == 0 ? html`<div class="card"><${ST.Empty} icon="collection">${b.target && data.slots.length == 0 ? 'No runs yet. Devices are chosen when the schedule is due.' : 'No runs on devices you can see.'}</${ST.Empty}></div>`
             : view[0] == 'groups' ? groups.map(function (g, i) {
                 var finished = g.state == 'complete' || g.state == 'error';
                 return html`<div class="card st-result-group" key=${g.state + i}>
@@ -994,7 +1033,7 @@
                     <ul class="list-group list-group-flush st-upnext">
                         ${d.upNext.map(function (j) { return html`<li key=${j._id} class="list-group-item">
                             <span class="st-upnext-time" title=${ST.fmt.time(j.dontQueueUntil)}>${j.dontQueueUntil <= ST.now() ? 'Due ' : ''}<${ST.Time} t=${j.dontQueueUntil} /></span>
-                            <span class="st-upnext-what">${j.scriptName}<${BatchLink} id=${j.batchId} /><span class="d-block small"><${DeviceCell} id=${j.node} compact=${true} /></span>
+                            <span class="st-upnext-what">${j.scriptName}<${BatchLink} id=${j.batchId} /><span class="d-block small">${j.target ? html`<${S.TargetCell} target=${j.target} compact=${true} />` : html`<${DeviceCell} id=${j.node} compact=${true} />`}</span>
                                 ${j.state != 'scheduled' ? html`<${ST.StatusBadge} status=${j.state} />` : null}</span>
                         </li>`; })}
                     </ul>

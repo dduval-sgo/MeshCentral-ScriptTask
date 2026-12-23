@@ -36,7 +36,7 @@
         return [Math.round(sec / 60), 60];
     }
 
-    // props: title, subtitle, schedule (when editing), settings (server defaults), onSubmit(schedule) -> Promise (resolve to close), onClose
+    // props: title, subtitle, schedule (when editing), group (a group schedule: one timetable for every device), settings (server defaults), onSubmit(schedule) -> Promise (resolve to close), onClose
     ST.dialogs.Schedule = function (props) {
         var stepMin = (props.settings && props.settings.scheduleStepMinutes) || 5;
         var initial = useMemo(function () {
@@ -61,7 +61,7 @@
         var err = useState(null);
         var set = function (k, v) { setF(function (o) { var n = Object.assign({}, o); n[k] = v; return n; }); };
         var toggleDay = function (d) { set('days', (f.days.indexOf(d) >= 0) ? f.days.filter(function (x) { return x != d; }) : f.days.concat([d])); };
-        var canShift = ['minutes', 'hourly', 'daily'].indexOf(f.recur) >= 0;
+        var canShift = !props.group && ['minutes', 'hourly', 'daily'].indexOf(f.recur) >= 0;
         var grace = props.settings ? props.settings.skipGraceSeconds : 120;
 
         var schedule = function () {
@@ -152,7 +152,7 @@
                 </div>` : null}
                 <div class="row g-3 mb-3">
                     <fieldset class=${canShift ? 'col-md-7' : 'col-12'}>
-                        <legend class="form-label fs-6">If the device is offline</legend>
+                        <legend class="form-label fs-6">${props.group ? 'If a device is offline' : 'If the device is offline'}</legend>
                         ${radio('offline', 'wait', 'Run when it reconnects')}
                         ${radio('offline', 'window', 'Run if it reconnects within', f.offline == 'window' ? html`
                             <div class="input-group input-group-sm mt-1 st-window">

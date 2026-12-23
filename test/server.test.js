@@ -59,6 +59,7 @@ function createPlugin(pluginDir, args) {
         getConfigFilePath: function (f) { return path.join(dataDir, f); },
         webserver: {
             wsagents: {},
+            users: Object.fromEntries(Object.values(USERS).map(u => [u._id, Object.assign({}, u)])),
             meshes: { [MESH]: { _id: MESH, name: 'Test Lab' } },
             GetNodeWithRights: function (domain, user, nodeId, cb) {
                 const r = (RIGHTS[user._id] || {})[nodeId];
@@ -68,7 +69,14 @@ function createPlugin(pluginDir, args) {
             CreateNodeDispatchTargets: function (meshId, nodeId) { return ['*', meshId, nodeId]; },
             IsMeshViewable: function (user, meshId) { return meshId == MESH && user._id != 'user//carol' && Object.keys(RIGHTS[user._id] || {}).length > 0; }
         },
-        db: { Get: function (id, cb) { cb(null, [Object.assign({ _id: id, meshid: MESH, name: id.split('/').pop() }, DEVICE_INFO[id] || {})]); } },
+        db: {
+            // Tests of group schedules fill meshServer.nodes; other tests can look up any device
+            Get: function (id, cb) {
+                if (meshServer.nodes != null) { const n = meshServer.nodes.find(x => x._id == id); cb(null, n ? [Object.assign({}, n)] : []); return; }
+                cb(null, [Object.assign({ _id: id, meshid: MESH, name: id.split('/').pop() }, DEVICE_INFO[id] || {})]);
+            },
+            GetAllTypeNoTypeField: function (type, domain, cb) { cb(null, (meshServer.nodes || []).filter(n => n.domain == domain).map(n => Object.assign({}, n))); }
+        },
         DispatchEvent: function (targets, source, ev) { events.push({ targets: targets, ev: ev }); },
         pluginHandler: {}
     };
@@ -839,4 +847,181 @@ test('built-in variables describe the device, its group, the script and the run'
     assert.ok(Date.parse(vars['GBL:runTime']) >= before - 1000 && /Z$/.test(vars['GBL:runTime']), vars['GBL:runTime']);
     p.meshServer.db.Get = get;
     delete p.meshServer.webserver.wsagents[LIN];
+});
+
+// ---- Group schedules ----
+
+const dev = (n, extra) => Object.assign({ _id: 'node//' + n, type: 'node', mtype: 2, domain: '', meshid: MESH, name: n, osdesc: 'Ubuntu 24.04 LTS' }, extra || {});
+// A server with these devices; the admin has full rights on every device, others follow RIGHTS
+async function groupCtx(nodes) {
+    const ctx = createPlugin(); await ready(ctx);
+    const ms = ctx.plugin.meshServer, original = ms.webserver.GetNodeWithRights;
+    ms.nodes = nodes;
+    ctx.denied = new Set();
+    ms.webserver.GetNodeWithRights = function (domain, user, nodeId, cb) {
+        const n = ms.nodes.find(x => x._id == nodeId);
+        if (n == null) { cb(null, 0, false); return; }
+        if (user._id != 'user//admin') { original(domain, user, nodeId, (node, r, v) => cb(node ? n : null, r, v)); return; }
+        if (ctx.denied.has(nodeId)) cb(null, 0, false); else cb(n, 0xFFFFFFFF, true);
+    };
+    ctx.jobs = async () => (await ctx.plugin.db.scriptFile.find({ type: 'job' }).toArray());
+    ctx.group = async () => (await ctx.plugin.db.getGroupSchedules())[0];
+    // Make the schedule due now, as if its time had come
+    ctx.due = async (ago) => { const at = nowS() - (ago || 1); await ctx.plugin.db.update((await ctx.group())._id, { nextRun: at }); return at; };
+    ctx.connect = (nodeId, sent) => { ms.webserver.wsagents[nodeId] = { dbNodeKey: nodeId, dbMeshKey: MESH, send: m => sent.push(JSON.parse(m)) }; };
+    ctx.add = async (user, target, schedule, filetype) => {
+        const sid = (await rpc(ctx.plugin, 'admin', 'addScript', { name: 'Grouped', filetype: filetype || 'bash', content: 'uptime' })).data.id;
+        return Object.assign({ sid: sid }, await rpc(ctx.plugin, user, 'addGroupSchedule', { scriptId: sid, target: target, schedule: Object.assign({ recur: 'daily', interval: 1, startAt: nowS() + 3600, timezone: 'UTC' }, schedule || {}) }));
+    };
+    return ctx;
+}
+const nodesOf = jobs => jobs.map(j => j.node).sort();
+
+test('a group schedule runs on whoever is in the group when it fires', async function () {
+    const ctx = await groupCtx([dev('a'), dev('b'), dev('elsewhere', { meshid: 'mesh//other' }), dev('noagent', { mtype: 1 })]);
+    const r = await ctx.add('admin', { meshId: MESH });
+    assert.ok(r.ok, r.error);
+    await ctx.plugin.queueRun();
+    assert.strictEqual((await ctx.jobs()).length, 0, 'nothing is queued before it is due');
+    // A device joins and another leaves before it fires
+    ctx.plugin.meshServer.nodes.push(dev('new'));
+    ctx.plugin.meshServer.nodes.find(n => n.name == 'b').meshid = 'mesh//other';
+    const slot = await ctx.due();
+    await ctx.plugin.queueRun(); await wait(100);
+    const jobs = await ctx.jobs(), g = await ctx.group();
+    assert.deepStrictEqual(nodesOf(jobs), ['node//a', 'node//new']);
+    assert.ok(jobs.every(j => j.slot == slot && j.runById == 'user//admin' && j.batchId == r.data.batchId && j.jobSchedule == String(g._id)));
+    assert.ok(g.nextRun > nowS(), 'moved on to its next time');
+    assert.strictEqual(g.lastResult.queued, 2);
+    await ctx.plugin.queueRun(); await wait(100);
+    assert.strictEqual((await ctx.jobs()).length, 2, 'fires once per slot');
+    const batch = (await rpc(ctx.plugin, 'admin', 'batch', { batchId: r.data.batchId })).data;
+    assert.deepStrictEqual([batch.rows.length, batch.missing, batch.batch.target.meshId], [2, [], MESH]);
+});
+
+test('group schedules by tag, alone or within a group', async function () {
+    const ctx = await groupCtx([dev('a', { tags: ['web'] }), dev('b', { tags: ['db'] }), dev('c', { tags: ['web'], meshid: 'mesh//other' }), dev('d')]);
+    await ctx.add('admin', { tag: 'web' });
+    await ctx.due(); await ctx.plugin.queueRun(); await wait(100);
+    assert.deepStrictEqual(nodesOf(await ctx.jobs()), ['node//a', 'node//c']);
+    const both = await groupCtx([dev('a', { tags: ['web'] }), dev('b', { tags: ['db'] }), dev('c', { tags: ['web'], meshid: 'mesh//other' })]);
+    await both.add('admin', { meshId: MESH, tag: 'web' });
+    await both.due(); await both.plugin.queueRun(); await wait(100);
+    assert.deepStrictEqual(nodesOf(await both.jobs()), ['node//a']);
+});
+
+test('an offline device in a group never builds up runs, and results do not disturb the schedule', async function () {
+    const ctx = await groupCtx([dev('a'), dev('off')]);
+    await ctx.add('admin', { meshId: MESH });
+    const sent = []; ctx.connect('node//a', sent);
+    await ctx.due(); await ctx.plugin.queueRun(); await wait(150);
+    assert.strictEqual(sent.length, 1, 'sent in the same queue check');
+    const next = (await ctx.group()).nextRun;
+    agentSends(ctx.plugin, 'node//a', { pluginaction: 'jobComplete', jobId: sent[0].jobId, scriptId: 'x', retVal: 'ok', errVal: null, dispatchTime: nowS() });
+    await wait(150);
+    assert.strictEqual((await ctx.group()).nextRun, next);
+    for (let i = 0; i < 3; i++) { await ctx.due(); await ctx.plugin.queueRun(); await wait(100); }
+    const jobs = await ctx.jobs();
+    assert.strictEqual(jobs.filter(j => j.node == 'node//off').length, 1);
+    assert.strictEqual((await ctx.group()).lastResult.busy, 2, 'both still have an unfinished run');
+});
+
+test('a queued run is dropped if the device has left the group by the time it connects', async function () {
+    const ctx = await groupCtx([dev('left'), dev('stays')]);
+    await ctx.add('admin', { meshId: MESH });
+    await ctx.due(); await ctx.plugin.queueRun(); await wait(100);
+    ctx.plugin.meshServer.nodes[0].meshid = 'mesh//other';
+    const sent = []; ctx.connect('node//left', sent); ctx.connect('node//stays', sent);
+    await ctx.plugin.queueRun(); await wait(150);
+    assert.strictEqual(sent.length, 1);
+    const jobs = await ctx.jobs(), left = jobs.find(j => j.node == 'node//left');
+    assert.ok(left.cancelled && left.completeTime && /left the schedule/.test(left.errorVal));
+    assert.ok(jobs.find(j => j.node == 'node//stays').dispatchTime);
+});
+
+test('group schedules follow their owner\'s rights', async function () {
+    const ctx = await groupCtx([dev('a'), dev('b'), dev('win', { osdesc: 'Windows 11 Pro' })]);
+    await ctx.add('admin', { meshId: MESH });
+    ctx.denied.add('node//b');
+    await ctx.due(); await ctx.plugin.queueRun(); await wait(100);
+    assert.deepStrictEqual(nodesOf(await ctx.jobs()), ['node//a'], 'not on a device the owner lost, nor Bash on Windows');
+    let res = (await ctx.group()).lastResult;
+    assert.deepStrictEqual([res.queued, res.noAccess, res.wrongSystem, res.problem], [1, 1, 1, null]);
+    // The account is deleted while a run waits: that run is dropped, and later ones don't happen
+    delete ctx.plugin.meshServer.webserver.users['user//admin'];
+    const sent = []; ctx.connect('node//a', sent);
+    await ctx.plugin.queueRun(); await wait(150);
+    await ctx.due(); await ctx.plugin.queueRun(); await wait(150);
+    assert.strictEqual(sent.length, 0);
+    assert.strictEqual((await ctx.jobs()).length, 1);
+    assert.match((await ctx.group()).lastResult.problem, /no longer exists/);
+    // A locked account doesn't run anything either
+    ctx.plugin.meshServer.webserver.users['user//admin'] = { _id: 'user//admin', name: 'admin', siteadmin: 32, pluginPerms: { manage: true } };
+    assert.match(ctx.plugin.groupOwner('user//admin').problem, /locked/);
+});
+
+test('one-time group schedules run once and are removed, or stay to explain why nothing ran', async function () {
+    const ctx = await groupCtx([dev('a')]);
+    const r = await ctx.add('admin', { meshId: MESH }, { recur: 'once', startAt: nowS() - 30 });
+    assert.ok(r.ok, r.error);
+    await wait(150); await ctx.plugin.queueRun(); await wait(100); await ctx.plugin.queueRun(); await wait(100);
+    assert.strictEqual((await ctx.jobs()).length, 1);
+    assert.strictEqual(await ctx.group(), undefined);
+    const none = await groupCtx([]);
+    await none.add('admin', { meshId: MESH }, { recur: 'once', startAt: nowS() + 60 });
+    await none.plugin.db.update((await none.group())._id, { startAt: nowS() - 5, nextRun: nowS() - 5 });
+    await none.plugin.queueRun(); await wait(100);
+    const g = await none.group();
+    assert.deepStrictEqual([g.nextRun, g.lastResult.queued], [null, 0]);
+});
+
+test('who can create, see and change group schedules', async function () {
+    const ctx = await groupCtx([dev('linux0001', { tags: ['web'] })]);
+    const p = ctx.plugin, target = { meshId: MESH };
+    assert.strictEqual((await ctx.add('alice', target)).error, 'Only ScriptTask managers can do this.');
+    assert.strictEqual((await ctx.add('carol', target)).error, 'Device group not found.', 'carol can\'t see the group');
+    assert.strictEqual((await ctx.add('admin', {})).ok, false);
+    await ctx.add('admin', target);
+    const g = await ctx.group();
+    assert.strictEqual((await rpc(p, 'carol', 'schedules', {})).data.total, 0);
+    assert.strictEqual((await rpc(p, 'carol', 'deleteSchedule', { scheduleId: g._id })).ok, false);
+    assert.strictEqual((await rpc(p, 'alice', 'pauseSchedule', { scheduleId: g._id, paused: true })).ok, false);
+    // A schedule for a tag alone: other managers see it but can't change it
+    await rpc(p, 'admin', 'deleteSchedule', { scheduleId: g._id });
+    await ctx.add('admin', { tag: 'web' });
+    const tagged = await ctx.group(), seen = (await rpc(p, 'carol', 'schedules', {})).data;
+    assert.deepStrictEqual([seen.total, seen.schedules[0].canChange], [1, false]);
+    assert.strictEqual((await rpc(p, 'carol', 'updateSchedule', { scheduleId: tagged._id, schedule: { recur: 'daily', interval: 1, startAt: nowS() + 60 } })).ok, false);
+    assert.deepStrictEqual((await rpc(p, 'carol', 'scheduleAction', { scheduleIds: [tagged._id], action: 'delete' })).data, { done: 0, skipped: 1 });
+    // Someone using that device's tab sees that it applies
+    const tab = (await rpc(p, 'alice', 'nodeData', { nodeId: LIN })).data.schedules;
+    assert.deepStrictEqual(tab.map(s => [s.type, s.target.tag, s.lastResult]), [['groupSchedule', 'web', undefined]]);
+});
+
+test('pausing, editing and deleting a group schedule', async function () {
+    const ctx = await groupCtx([dev('a'), dev('b')]);
+    const r = await ctx.add('admin', { meshId: MESH }, { anchor: 'actual' });
+    const p = ctx.plugin, g = await ctx.group();
+    assert.strictEqual(g.anchor, 'slot', 'late runs can\'t shift a shared timetable');
+    const sent = []; ctx.connect('node//a', sent);
+    await ctx.due(); await p.queueRun(); await wait(150);
+    await rpc(p, 'admin', 'pauseSchedule', { scheduleId: g._id, paused: true });
+    assert.deepStrictEqual(nodesOf(await ctx.jobs()), ['node//a'], 'the waiting run is removed, the running one stays');
+    await p.queueRun();
+    assert.strictEqual((await ctx.group()).nextRun, null);
+    await rpc(p, 'admin', 'pauseSchedule', { scheduleId: g._id, paused: false });
+    assert.ok((await ctx.group()).nextRun > nowS());
+    const at = nowS() + 7200;
+    assert.ok((await rpc(p, 'admin', 'updateSchedule', { scheduleId: g._id, schedule: { recur: 'hourly', interval: 2, startAt: at } })).ok);
+    assert.strictEqual((await ctx.group()).nextRun, at);
+    const over = (await rpc(p, 'admin', 'overview', {})).data;
+    assert.deepStrictEqual([over.schedules.active, over.upNext.length, over.upNext[0].target.meshId], [1, 1, MESH]);
+    // History cleanup keeps the batch while its schedule exists
+    await p.db.update((await p.db.getBatch(r.data.batchId))._id, { createdAt: 1 });
+    await p.db.scriptFile.deleteMany({ type: 'job' }); await p.db.deleteOldHistory(1);
+    assert.ok(await p.db.getBatch(r.data.batchId));
+    // Deleting the script deletes its group schedules
+    assert.strictEqual((await rpc(p, 'admin', 'scriptData', { scriptId: r.sid })).data.schedules.length, 1);
+    await rpc(p, 'admin', 'deleteItem', { id: r.sid });
+    assert.strictEqual(await ctx.group(), undefined);
 });
